@@ -1,0 +1,26 @@
+#!/bin/bash
+# Поддельный playerctl для тестов. Состояние в $FAKE_DIR.
+LOG="$FAKE_DIR/calls.log"
+if [ "$1" = "-l" ]; then
+  echo "spotify"
+  echo "firefox.instance_1_13"
+  exit 0
+fi
+if [ "$1" = "-p" ]; then
+  echo "$2" >> "$FAKE_DIR/players.log"
+fi
+shift 2                                  # убрать "-p spotify"
+case "$*" in
+  *--follow*)
+    echo "event"; sleep 2; echo "event"; exec sleep 1000 ;;
+  metadata*)
+    if [ -f "$FAKE_DIR/track2" ]; then
+      printf '%s\x1f%s\x1f%s\x1f%s\x1f%s\n' "Кино" "Звезда по имени Солнце" "Звезда по имени Солнце" 225000000 "/com/spotify/track/BBB222"
+    else
+      printf '%s\x1f%s\x1f%s\x1f%s\x1f%s\n' "Кино" "Группа крови" "Группа крови" 283000000 "/com/spotify/track/AAA111"
+    fi ;;
+  status) echo Playing ;;
+  position) echo 12.5 ;;
+  next) echo next >> "$LOG"; touch "$FAKE_DIR/track2" ;;
+  previous|play-pause) echo "$1" >> "$LOG" ;;
+esac
