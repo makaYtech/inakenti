@@ -45,6 +45,7 @@
         <span id="pc" class="pill">ПК: —</span>
         <span id="scene-badge" class="pill">обычно</span>
         <span id="sleep-badge" class="pill">бодрствует</span>
+        <span id="leds-badge" class="pill">ленты: —</span>
         <span id="fw-badge" class="pill">fw —</span>
       </div>
 
@@ -448,6 +449,21 @@
     </section>
 
     <section id="page-board" class="page" hidden>
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>Плата-лент</h2>
+            <p class="meta">Вторая ESP32-S3: обе ленты, IK и LC</p>
+          </div>
+          <span class="badge" id="led-online">—</span>
+        </div>
+        <div class="kv"><span>Адрес</span><output id="led-ip">—</output></div>
+        <div class="kv"><span>Режимы</span><output id="led-modes">—</output></div>
+        <div class="kv"><span>Ток</span><output id="led-power">—</output></div>
+        <div class="kv"><span>Последний seq</span><output id="led-seq">—</output></div>
+        <p class="hint">Адрес плата сообщает сама по UDP; вручную его задавать не нужно. Если ленты не отвечают, проверь питание и Wi-Fi второй платы.</p>
+      </section>
+
       <section class="card soon">
         <div class="card-head">
           <div>

@@ -333,6 +333,17 @@ select {
 }
 .modes button { padding: 8px 6px; font-size: 13px; }
 
+.kv {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--bg2);
+}
+.kv:last-of-type { border-bottom: 0; }
+.kv output { color: var(--fg); font-variant-numeric: tabular-nums; }
+
 .row {
   display: grid;
   grid-template-columns: 76px minmax(0, 1fr) 64px;

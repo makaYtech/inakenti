@@ -40,6 +40,9 @@ class Ambi:
         self._zones = int(DEFAULTS["zones"])
         self._status: tuple[bool, str, str | None] | None = None
         self._lock = asyncio.Lock()
+        # Куда слать IK: плата-лент, если известна, иначе кеша (одна плата).
+        self.target = cfg.leds_ip or cfg.host
+        self._target_from_cache = False
 
     # ------------------------------------------------------------ управление
     async def apply(self, msg: dict):
@@ -74,6 +77,21 @@ class Ambi:
         elif self._on and old["fps"] != self.config["fps"]:
             # Период пересчитывается в цикле, перезапуск не нужен, но проще
             # применить сразу и не спорить с текущим sleep.
+            await self._restart()
+
+    async def set_target(self, host: str | None) -> None:
+        """Кеша нашла плату-лент и прислала её адрес.
+
+        Явный --leds-ip / INAKENTI_LED_IP имеет приоритет: автоопределение
+        не должно перебивать настройку пользователя.
+        """
+        host = (host or "").strip()
+        if not host or self.cfg.leds_ip or host == self.target:
+            return
+        log.info("плата-лент: %s, кадры ambilight пойдут напрямую", host)
+        self.target = host
+        self._target_from_cache = True
+        if self._on:
             await self._restart()
 
     async def probe(self) -> None:
@@ -144,7 +162,7 @@ class Ambi:
 
     async def _udp_socket(self) -> tuple[socket.socket, tuple]:
         loop = asyncio.get_running_loop()
-        infos = await loop.getaddrinfo(self.cfg.host, self.cfg.udp_port,
+        infos = await loop.getaddrinfo(self.target, self.cfg.udp_port,
                                        family=socket.AF_INET, type=socket.SOCK_DGRAM)
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setblocking(False)

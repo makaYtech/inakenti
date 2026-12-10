@@ -553,9 +553,26 @@ function applySources(m) {
   if (!list.length) sel.value = "";
 }
 
+function applyLeds(l) {
+  if (!l) return;
+  const badge = $("leds-badge");
+  const online = !!l.online;
+  badge.textContent = online ? "ленты: ок" : "ленты: нет связи";
+  badge.className = "pill" + (online ? "" : " offline");
+
+  $("led-online").textContent = online ? "онлайн" : "нет связи";
+  $("led-online").className = "badge" + (online ? "" : " soon-badge");
+  $("led-ip").textContent = l.ip || "—";
+  $("led-modes").textContent = online ? `${l.back_mode || "—"} / ${l.top_mode || "—"}` : "—";
+  const total = (l.back_ma || 0) + (l.top_ma || 0);
+  $("led-power").textContent = online ? `${l.back_ma || 0} + ${l.top_ma || 0} = ${total} мА` : "—";
+  $("led-seq").textContent = online && l.last_seq != null ? String(l.last_seq) : "—";
+}
+
 function applyState(m) {
   state = m;
   if (m.fw) setFw(m.fw);
+  applyLeds(m.leds);
   if (m.config && m.config.ambi) applyAmbiConfig(m.config.ambi);
   if (m.ambi) applyAmbiStatus(m.ambi);
 

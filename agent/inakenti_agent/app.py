@@ -144,6 +144,9 @@ class Agent:
             await self.ambi.set_config(msg.get("config"))
         elif t == "ambi.test":
             await self.ambi.probe()
+        elif t == "leds":
+            # Кеша нашла плату-лент: шлём IK напрямую, минуя её.
+            await self.ambi.set_target(msg.get("ip"))
         elif t == "source.set":
             await self.on_source(msg.get("player"))
         elif t == "error":

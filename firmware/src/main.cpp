@@ -11,7 +11,9 @@
 // 0.10.0: главное меню с быстрыми действиями «весь свет» и «верхняя белым 100%».
 // Протокол: docs/protocol.md (версия 1).
 #include <Adafruit_GFX.h>
+#ifndef LEDS_REMOTE
 #include <Adafruit_NeoPixel.h>
+#endif
 #include <Adafruit_ST7789.h>
 #include <Arduino.h>
 #include <ESPmDNS.h>
@@ -135,7 +137,10 @@ using namespace inak;
 #define LED_MA_PER_CHANNEL 20      // один цветовой канал WS2812B на полной яркости
 #define LED_IDLE_MA 1              // собственное потребление диода
 #define LIGHT_FRAME_MS 33          // ~30 кадров/с для анимаций
-#define AMBI_UDP_PORT 4210         // сюда агент шлёт кадры ambilight
+#define AMBI_UDP_PORT 4210         // сюда агент шлёт кадры ambilight (только LEDS_LOCAL)
+#define LED_CMD_PORT 4211          // кеша -> плата-лент: команды LC
+#define LED_TELEM_PORT 4212        // плата-лент -> кеша: телеметрия LT
+#define LED_TIMEOUT_MS 3500        // нет LT дольше: плата-лент считается оффлайн
 #define AMBI_STALE_MS 1000         // нет кадров дольше: считаем захват зависшим
 #define AMBI_PREVIEW_MS 200        // не чаще 5 раз в секунду отдаём предпросмотр в webui
 
@@ -146,8 +151,10 @@ GFXcanvas16 scratch(SCR_W, SCRATCH_H);  // один буфер на любой �
 U8G2_FOR_ADAFRUIT_GFX u8g2;
 WebSocketsServer ws(80);
 ESP32Encoder enc;
+#ifndef LEDS_REMOTE
 Adafruit_NeoPixel stripBack(LED_BACK_COUNT, LED_BACK_PIN, NEO_GRB + NEO_KHZ800);
 Adafruit_NeoPixel stripTop(LED_TOP_COUNT, LED_TOP_PIN, NEO_GRB + NEO_KHZ800);
+#endif
 
 // ---------------------------------------------------------------- палитра
 // Gruvbox light. Фон бежевый, а не белый: на IPS так мягче и нет «ядерной» белизны.
@@ -304,7 +311,24 @@ bool ambiDemandKnown = false;
 bool ambiCaptureOk = false;
 char ambiBackend[16] = "";
 char ambiError[32] = "";
+#ifdef LEDS_REMOTE
+// Связь с платой-лент: команды LC и телеметрия LT.
+WiFiUDP ledsUdp;
+IPAddress ledsIp;
+bool ledsIpValid = false;
+bool ledsOnline = false;
+uint32_t ledsLastMs = 0;
+uint32_t ledsLastSyncMs = 0;
+uint32_t ledsLastStateMs = 0;
+uint16_t ledsLastSeq = 0;
+LightMode ledsBackMode = LightMode::Off;
+LightMode ledsTopMode = LightMode::Off;
+bool ledsAmbiActive = false;
+bool ledsAmbiStale = false;
+bool ledsArmed = false;
+#else
 WiFiUDP ambiUdp;
+#endif
 
 // ---------------------------------------------------------------- источники музыки
 // Плата — источник правды: выбранный источник хранится в NVS и переживает
@@ -859,7 +883,13 @@ static void sendAmbiDemand();
 static void updateAmbiDemand();
 static void saveAmbiConfig();
 static void loadAmbiConfig();
+#ifndef LEDS_REMOTE
 static void handleAmbiUdp(uint32_t now);
+#else
+static void handleLtUdp(uint32_t now);
+static void ledsSyncAll();
+static void sendLedsInfo();
+#endif
 static void redrawAll();
 static void drawMenu();
 static void wakeBoard(uint32_t now, const char* why);
@@ -961,9 +991,36 @@ static size_t buildState(char* buf, size_t cap) {
   }
 
   const bool ambiEnabled = backOut.mode == LightMode::Ambilight;
-  const bool ambiActive = ambiShouldRun();
-  const bool ambiStale = ambiActive &&
-                         (!ambiFrameSeen || (uint32_t)(millis() - ambiLastFrameMs) > AMBI_STALE_MS);
+  bool ambiActive = ambiShouldRun();
+  bool ambiStale = ambiActive &&
+                   (!ambiFrameSeen || (uint32_t)(millis() - ambiLastFrameMs) > AMBI_STALE_MS);
+#ifdef LEDS_REMOTE
+  // На второй плате состояние ambilight знает она сама.
+  if (ledsOnline) {
+    ambiActive = ambiActive && ledsAmbiActive;
+    ambiStale = ledsAmbiStale;
+  } else {
+    ambiActive = false;
+    ambiStale = false;
+  }
+#endif
+
+  char ledsJson[192];
+#ifdef LEDS_REMOTE
+  {
+    const uint32_t age = ledsOnline ? (uint32_t)(millis() - ledsLastMs) : 0;
+    snprintf(ledsJson, sizeof ledsJson,
+             ",\"leds\":{\"online\":%s,\"ip\":\"%s\",\"back_mode\":\"%s\",\"top_mode\":\"%s\","
+             "\"back_ma\":%d,\"top_ma\":%d,\"last_seq\":%u,\"age_ms\":%u,\"armed\":%s}",
+             ledsOnline ? "true" : "false",
+             ledsIpValid ? ledsIp.toString().c_str() : "",
+             modeName(ledsBackMode), modeName(ledsTopMode),
+             ledsOnline ? lastBackMa : 0, ledsOnline ? lastTopMa : 0,
+             (unsigned)ledsLastSeq, (unsigned)age, ledsArmed ? "true" : "false");
+  }
+#else
+  ledsJson[0] = 0;
+#endif
 
   char prompt[96];
   const uint32_t nowMs = millis();
@@ -996,7 +1053,7 @@ static size_t buildState(char* buf, size_t cap) {
                   "\"ambi\":{\"enabled\":%s,\"active\":%s,\"capture\":%s,\"stale\":%s,"
                   "\"backend\":%s,\"fps\":%u,\"zones\":%u,\"error\":%s}%s,"
                   "\"power\":{\"back_ma\":%d,\"top_ma\":%d,\"total_ma\":%d,"
-                  "\"budget_ma\":%d,\"limited\":%s}}",
+                  "\"budget_ma\":%d,\"limited\":%s}%s}",
                   pcOnline ? "true" : "false", pcIdle ? "true" : "false",
                   sleeping ? "true" : "false", sleeping ? "false" : "true", sid, FW_VERSION,
                   sceneName(scene), sleepAfterS, lcdBrightness, transitionMs,
@@ -1020,7 +1077,7 @@ static size_t buildState(char* buf, size_t cap) {
                   (ambiActive && ambiCaptureOk) ? "true" : "false", ambiStale ? "true" : "false",
                   be, (unsigned)ambiCfg.fps, (unsigned)ambiCfg.zones, er, prompt,
                   lastBackMa, lastTopMa, lastBackMa + lastTopMa, POWER_BUDGET_MA,
-                  lastLimited ? "true" : "false");
+                  lastLimited ? "true" : "false", ledsJson);
 }
 
 static void sendState(uint8_t num) {
@@ -1185,6 +1242,11 @@ static void handleText(uint8_t num, const char* payload, size_t length, uint32_t
       ambiDemandKnown = true;
       sendAmbiConfig();
       sendAmbiDemand();
+#ifdef LEDS_REMOTE
+      // Если плата-лент уже найдена, агент сразу узнаёт её адрес для IK-кадров.
+      if (!ledsIpValid) ledsSyncAll();
+      sendLedsInfo();
+#endif
     }
     broadcastState();
     if (roles[num] == Role::Web) sendSources(num);
@@ -1267,7 +1329,12 @@ static void handleText(uint8_t num, const char* payload, size_t length, uint32_t
       if (sleeping) wakeBoard(now, "config.set");
       const char* err = applyConfig(doc);
       if (err) sendError(num, t, err);
-      else broadcastState();
+      else {
+#ifdef LEDS_REMOTE
+        ledsSyncAll();   // transition_ms, ambi.config и т.п.
+#endif
+        broadcastState();
+      }
       break;
     }
     case Msg::Sources:
@@ -1831,6 +1898,7 @@ static int fillStrip(int count, const LightCfg& c, uint32_t now, Rgb* out) {
   return ma;
 }
 
+#ifndef LEDS_REMOTE
 // Залить кадр в ленту с коэффициентом ограничения мощности.
 static void showStrip(Adafruit_NeoPixel& strip, int count, const Rgb* px, float k) {
   if (k > 1) k = 1;
@@ -1841,6 +1909,7 @@ static void showStrip(Adafruit_NeoPixel& strip, int count, const Rgb* px, float 
   }
   strip.show();
 }
+#endif
 
 // Смешать показанный кадр с целевым. Возвращает true, пока переход не завершён.
 static bool fadeStrip(Rgb* out, const Rgb* target, int n, bool& active, bool& valid, uint32_t dt) {
@@ -1883,6 +1952,7 @@ static int stripMa(const Rgb* px, int n) {
 
 // Отрисовать обе ленты. Анимации и переходы перерисовываются ~30 раз в секунду,
 // статика — по изменению.
+#ifndef LEDS_REMOTE
 static void renderLights(uint32_t now) {
   LightCfg backEff = effectiveCfg(false), topEff = effectiveCfg(true);
   const bool animated = isAnimated(backEff.mode) || isAnimated(topEff.mode) || backFade || topFade;
@@ -1954,6 +2024,9 @@ static void renderLights(uint32_t now) {
   lastTopMa = (int)(topNeed * topK + 0.5f);
   lastLimited = backK < 0.999f || topK < 0.999f;
 }
+#else
+static void renderLights(uint32_t) {}   // лентами управляет вторая плата
+#endif
 
 // Применить lights.set. Возвращает nullptr или текст ошибки.
 // Меняет только запрошенное состояние `lights`; сцена (desk/all_off) — оверлей.
@@ -2050,6 +2123,69 @@ static const char* applyLights(JsonVariantConst d) {
   return nullptr;
 }
 
+#ifdef LEDS_REMOTE
+// ---------------------------------------------------------------- LC/LT: вторая плата
+// Формат LC: 'L''C', версия, тип, payload (docs/tz/protocol.md, 8.3).
+static void sendLc(const uint8_t* buf, size_t len) {
+  if (WiFi.status() != WL_CONNECTED) return;
+  IPAddress dst = ledsIpValid ? ledsIp : IPAddress(255, 255, 255, 255);
+  ledsUdp.beginPacket(dst, LED_CMD_PORT);
+  ledsUdp.write(buf, len);
+  ledsUdp.endPacket();
+}
+
+static void sendLcMode(bool top, const LightCfg& c) {
+  const uint8_t b[11] = {'L', 'C', 1, 1, (uint8_t)(top ? 1 : 0), (uint8_t)c.mode,
+                         c.r, c.g, c.b, c.brightness, c.speed};
+  sendLc(b, sizeof b);
+}
+
+static void sendLcScene() {
+  const uint8_t b[5] = {'L', 'C', 1, 2, (uint8_t)scene};
+  sendLc(b, sizeof b);
+}
+
+static void sendLcAmbi() {
+  uint8_t b[16];
+  b[0] = 'L'; b[1] = 'C'; b[2] = 1; b[3] = 3;
+  b[4] = ambiCfg.fps;
+  b[5] = ambiCfg.smoothingMs & 0xFF; b[6] = ambiCfg.smoothingMs >> 8;
+  b[7] = ambiCfg.gammaX10;
+  b[8] = ambiCfg.brightness;
+  b[9] = ambiCfg.blackOff ? 1 : 0;
+  b[10] = ambiCfg.zones;
+  b[11] = ambiCfg.reverse ? 1 : 0;
+  b[12] = ambiCfg.maxWidth & 0xFF; b[13] = ambiCfg.maxWidth >> 8;
+  b[14] = transitionMs & 0xFF; b[15] = transitionMs >> 8;
+  sendLc(b, sizeof b);
+}
+
+static void sendLedsInfo() {
+  if (!ledsIpValid) return;
+  char ip[20];
+  snprintf(ip, sizeof ip, "%s", ledsIp.toString().c_str());
+  char buf[128];
+  int n = snprintf(buf, sizeof buf,
+                   "{\"t\":\"leds\",\"ip\":\"%s\",\"online\":%s}", ip,
+                   ledsOnline ? "true" : "false");
+  if (n <= 0) return;
+  for (uint8_t i = 0; i < WEBSOCKETS_SERVER_CLIENT_MAX; i++)
+    if (roles[i] == Role::Agent) ws.sendTXT(i, buf, (size_t)n);
+}
+
+// Полная синхронизация: режимы, сцена, настройки ambi, ping.
+// Шлём при каждом изменении и раз в 2 с как keepalive/догон после ребута.
+static void ledsSyncAll() {
+  sendLcMode(false, lights.back);
+  sendLcMode(true, lights.top);
+  sendLcScene();
+  sendLcAmbi();
+  const uint8_t ping[4] = {'L', 'C', 1, 4};
+  sendLc(ping, sizeof ping);
+  ledsLastSyncMs = millis();
+}
+#endif
+
 // Зафиксировать быстрое действие из меню: перерисовать ленты и сохранить в NVS.
 static void commitLightChange(uint32_t now) {
   lightsDirty = true;
@@ -2057,6 +2193,9 @@ static void commitLightChange(uint32_t now) {
   lightsSaveAt = millis();
   lastActivityMs = now;
   updateAmbiDemand();
+#ifdef LEDS_REMOTE
+  ledsSyncAll();
+#endif
   if (sleeping) wakeBoard(now, "свет");
 }
 
@@ -2405,6 +2544,7 @@ static void sendAmbiPreview(const uint8_t* zones, int n, uint32_t now) {
     if (roles[i] == Role::Web) ws.sendTXT(i, buf, k);
 }
 
+#ifndef LEDS_REMOTE
 static void handleAmbiUdp(uint32_t now) {
   uint8_t buf[384];
   for (;;) {
@@ -2427,7 +2567,55 @@ static void handleAmbiUdp(uint32_t now) {
     sendAmbiPreview(buf + 7, nl, now);
   }
 }
+#else
+// Телеметрия платы-лент: online, фактические мА, режимы, seq кадров.
+static void handleLtUdp(uint32_t now) {
+  for (;;) {
+    int avail = ledsUdp.parsePacket();
+    if (avail <= 0) break;
+    uint8_t buf[32];
+    if (avail > (int)sizeof buf) {
+      while (ledsUdp.available()) ledsUdp.read();
+      continue;
+    }
+    int len = ledsUdp.read(buf, sizeof buf);
+    if (len < 12 || buf[0] != 'L' || buf[1] != 'T' || buf[2] != 1) continue;
 
+    const IPAddress from = ledsUdp.remoteIP();
+    if (!ledsIpValid || ledsIp != from) {
+      ledsIp = from;
+      ledsIpValid = true;
+      if (uiPrefs.begin("ui", false)) {
+        uiPrefs.putString("l_ip", ledsIp.toString());
+        uiPrefs.end();
+      }
+      Serial.printf("плата-лент найдена: %s\n", ledsIp.toString().c_str());
+    }
+    const bool wasOffline = !ledsOnline;
+    ledsOnline = true;
+    ledsLastMs = now;
+
+    const uint8_t flags = buf[3];
+    ledsAmbiActive = flags & 1;
+    ledsAmbiStale = flags & 2;
+    ledsArmed = flags & 4;
+    lastBackMa = (int)((uint16_t)buf[4] | ((uint16_t)buf[5] << 8));
+    lastTopMa = (int)((uint16_t)buf[6] | ((uint16_t)buf[7] << 8));
+    ledsBackMode = (LightMode)buf[8];
+    ledsTopMode = (LightMode)buf[9];
+    ledsLastSeq = (uint16_t)buf[10] | ((uint16_t)buf[11] << 8);
+    lastLimited = lastBackMa + lastTopMa > (int)(POWER_BUDGET_MA * 0.98f);
+
+    if (wasOffline) sendLedsInfo();
+    if (now - ledsLastStateMs >= 1000) {
+      ledsLastStateMs = now;
+      broadcastState();
+    }
+  }
+}
+#endif
+
+#ifndef LEDS_REMOTE
 static void setupLedStrips() {
   stripBack.begin();
   stripBack.setBrightness(255);
@@ -2455,6 +2643,7 @@ static void setupLedStrips() {
   Serial.printf("LED старт: 21 белый 100%%, 47 радуга 60%%, расчётный ток %d мА\n",
                 lastBackMa + lastTopMa);
 }
+#endif
 
 // ---------------------------------------------------------------- UI: подсветка, сон, настройки
 static void applyLcdBacklight() {
@@ -2470,6 +2659,16 @@ static void loadUiConfig() {
   lcdBrightness = (int)uiPrefs.getUChar("lcd", 100);
   transitionMs = (int)uiPrefs.getUShort("trans", 300);
   uiPrefs.getString("src", sourceId, sizeof sourceId);
+#ifdef LEDS_REMOTE
+  {
+    String lip = uiPrefs.getString("l_ip", "");
+    IPAddress tmp;
+    if (lip.length() && tmp.fromString(lip)) {
+      ledsIp = tmp;
+      ledsIpValid = true;
+    }
+  }
+#endif
 
   encCfg.rotate = uiPrefs.getUChar("e_rot", A_VOLUME);
   encCfg.holdRotate = uiPrefs.getUChar("e_hold", A_NEXT_PREV);
@@ -2770,8 +2969,13 @@ static void startServices() {
   ws.begin();
   ws.onEvent(onWsEvent);
   ws.enableHeartbeat(15000, 5000, 2);
+#ifdef LEDS_REMOTE
+  ledsUdp.begin(LED_TELEM_PORT);
+  Serial.printf("плата-лент: LC %u, LT %u\n", (unsigned)LED_CMD_PORT, (unsigned)LED_TELEM_PORT);
+#else
   ambiUdp.begin(AMBI_UDP_PORT);
   Serial.printf("ambilight: UDP %u\n", (unsigned)AMBI_UDP_PORT);
+#endif
   Serial.printf("готово: ws://%s/ws  (и ws://inakenti.local/ws, если в системе работает mDNS)\n",
                 WiFi.localIP().toString().c_str());
 }
@@ -2799,7 +3003,9 @@ void setup() {
   drawStatic();
   applyLcdBacklight();
   setupEncoder();
+#ifndef LEDS_REMOTE
   setupLedStrips();  // 21: белый 100%, 47: радуга (яркость ограничена бюджетом БП)
+#endif
   ambiBuildGamma();
 
   WiFi.persistent(false);
@@ -2830,7 +3036,22 @@ void loop() {
     broadcastState();
   }
   updateSleep(now);
+#ifdef LEDS_REMOTE
+  handleLtUdp(now);
+  if (ledsOnline && (uint32_t)(now - ledsLastMs) > LED_TIMEOUT_MS) {
+    ledsOnline = false;
+    ledsAmbiActive = false;
+    ledsAmbiStale = false;
+    lastBackMa = lastTopMa = 0;
+    lastLimited = false;
+    sendLedsInfo();
+    broadcastState();
+    Serial.println("плата-лент оффлайн (нет LT)");
+  }
+  if ((uint32_t)(now - ledsLastSyncMs) >= 2000) ledsSyncAll();
+#else
   handleAmbiUdp(now);
+#endif
   updateAmbiDemand();
 
   // тихое восстановление регистров дисплея после возможных просадок питания

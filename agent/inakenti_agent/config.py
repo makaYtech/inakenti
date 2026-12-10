@@ -37,6 +37,9 @@ def load_env() -> Path | None:
 class Config:
     device: str = "ws://inakenti.local/ws"
     udp_port: int = 4210
+    # Адрес платы-лент для IK-кадров. Пусто — шлём на кешу (одна плата).
+    # Кеша сама присылает найденный адрес сообщением {"t":"leds"}.
+    leds_ip: str = ""
     player: str = "spotify"
     metrics_interval: float = 1.0
     idle_timeout: int = 600

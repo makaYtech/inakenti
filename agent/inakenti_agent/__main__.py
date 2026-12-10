@@ -19,6 +19,7 @@ def main() -> int:
     r = sub.add_parser("run", parents=[common], help="запустить агента (команда по умолчанию)")
     r.add_argument("--device", help="адрес платы, по умолчанию ws://inakenti.local/ws или $INAKENTI_DEVICE")
     r.add_argument("--udp-port", type=int, default=4210)
+    r.add_argument("--leds-ip", help="адрес платы-лент для ambilight; пусто — кеша или автоопределение")
     r.add_argument("--player", default="spotify", help="стартовый MPRIS-плеер")
     r.add_argument("--metrics-interval", type=float, default=1.0)
     r.add_argument("--idle-timeout", type=int, default=600, help="секунд простоя до idle")
@@ -45,6 +46,7 @@ def main() -> int:
     cfg = Config(verbose=args.verbose)
     if cmd == "run":
         cfg.device = args.device or os.environ.get("INAKENTI_DEVICE") or cfg.device
+        cfg.leds_ip = args.leds_ip or os.environ.get("INAKENTI_LED_IP") or ""
         cfg.udp_port, cfg.player = args.udp_port, args.player
         cfg.metrics_interval, cfg.idle_timeout = args.metrics_interval, args.idle_timeout
         cfg.disk_path, cfg.use_idle = args.disk, not args.no_idle
