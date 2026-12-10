@@ -1,0 +1,477 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#1d2021">
+  <title>inakenti · свет</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">inakenti <span>свет</span></div>
+    <div class="top-right">
+      <div class="conn-status" aria-live="polite">
+        <span id="dot" class="dot offline" aria-hidden="true"></span>
+        <span id="status">не подключено</span>
+      </div>
+      <button id="conn-toggle" class="ghost" type="button" aria-expanded="false" aria-controls="conn-panel">
+        Подключение
+      </button>
+    </div>
+  </header>
+
+  <div id="conn-panel" class="conn-panel hidden">
+    <label class="conn-field">
+      <span>Адрес платы</span>
+      <input id="url" placeholder="ws://inakenti.local/ws" spellcheck="false" autocomplete="off">
+    </label>
+    <button id="connect" class="primary" type="button">Подключиться</button>
+    <p class="hint">На сайте homelab адрес подставляется сам: <code>wss://</code> для HTTPS и <code>ws://</code> для HTTP.</p>
+  </div>
+
+  <nav class="tabs" aria-label="Разделы">
+    <button class="tab active" type="button" data-page="light" aria-current="page">Свет</button>
+    <button class="tab" type="button" data-page="ambilight">Ambilight</button>
+    <button class="tab" type="button" data-page="setup">Экран и энкодер</button>
+    <button class="tab" type="button" data-page="metrics">Метрики</button>
+    <button class="tab" type="button" data-page="network">Сеть</button>
+    <button class="tab" type="button" data-page="board">Плата</button>
+  </nav>
+
+  <main>
+    <section id="page-light" class="page active">
+      <div class="status-strip">
+        <span id="pc" class="pill">ПК: —</span>
+        <span id="scene-badge" class="pill">обычно</span>
+        <span id="sleep-badge" class="pill">бодрствует</span>
+        <span id="fw-badge" class="pill">fw —</span>
+      </div>
+
+      <section class="card presets">
+        <div class="card-head">
+          <div>
+            <h2>Быстро</h2>
+            <p class="meta">Готовые сочетания для двух лент</p>
+          </div>
+        </div>
+        <div class="preset-row">
+          <button type="button" data-preset="show">Светошоу</button>
+          <button type="button" data-preset="white">Только белый</button>
+          <button type="button" data-preset="desk">Desk</button>
+          <button type="button" data-preset="rainbow">Вся радуга</button>
+          <button type="button" data-preset="off" class="danger">Всё выключить</button>
+        </div>
+        <div class="source-row">
+          <label class="source-pick">
+            <span>Источник музыки</span>
+            <select id="source">
+              <option value="">—</option>
+            </select>
+          </label>
+        </div>
+      </section>
+
+      <div class="grid">
+        <section class="card strip" data-strip="back">
+          <div class="card-head">
+            <div>
+              <h2>Задняя</h2>
+              <p class="meta">GPIO 47 · 49 диодов</p>
+            </div>
+            <span class="badge" id="back-badge">off</span>
+          </div>
+
+          <div class="modes" id="back-modes">
+            <button type="button" data-mode="off">Выкл</button>
+            <button type="button" data-mode="color">Цвет</button>
+            <button type="button" data-mode="rainbow">Радуга</button>
+            <button type="button" data-mode="ambilight">Ambient</button>
+            <button type="button" data-mode="chase">Бег</button>
+            <button type="button" data-mode="breathe">Дыхание</button>
+          </div>
+
+          <label class="row">
+            <span>Цвет</span>
+            <input type="color" id="back-color" value="#ffffff">
+            <output></output>
+          </label>
+          <label class="row">
+            <span>Яркость</span>
+            <input type="range" id="back-brightness" min="0" max="100" value="100">
+            <output id="back-brightness-v">100%</output>
+          </label>
+          <label class="row">
+            <span>Скорость</span>
+            <input type="range" id="back-speed" min="0" max="100" value="50">
+            <output id="back-speed-v">50</output>
+          </label>
+        </section>
+
+        <section class="card strip" data-strip="top">
+          <div class="card-head">
+            <div>
+              <h2>Верхняя</h2>
+              <p class="meta">GPIO 21 · 43 диода</p>
+            </div>
+            <span class="badge" id="top-badge">off</span>
+          </div>
+
+          <div class="modes" id="top-modes">
+            <button type="button" data-mode="off">Выкл</button>
+            <button type="button" data-mode="color">Цвет</button>
+            <button type="button" data-mode="rainbow">Радуга</button>
+            <button type="button" data-mode="chase">Бег</button>
+            <button type="button" data-mode="breathe">Дыхание</button>
+            <button type="button" data-mode="desk">Desk</button>
+          </div>
+
+          <label class="row">
+            <span>Цвет</span>
+            <input type="color" id="top-color" value="#ffffff">
+            <output></output>
+          </label>
+          <label class="row">
+            <span>Яркость</span>
+            <input type="range" id="top-brightness" min="0" max="100" value="60">
+            <output id="top-brightness-v">60%</output>
+          </label>
+          <label class="row">
+            <span>Скорость</span>
+            <input type="range" id="top-speed" min="0" max="100" value="50">
+            <output id="top-speed-v">50</output>
+          </label>
+        </section>
+      </div>
+
+      <section class="card power">
+        <div class="card-head">
+          <div>
+            <h2>Питание</h2>
+            <p class="meta">БП 25 Вт · 5 В · запас 20% · лимит 4000 мА</p>
+          </div>
+          <span class="badge" id="power-badge">0 мА</span>
+        </div>
+
+        <div class="power-row">
+          <span>Задняя</span>
+          <div class="bar"><i id="back-bar"></i></div>
+          <b id="back-ma">0 мА</b>
+        </div>
+        <div class="power-row">
+          <span>Верхняя</span>
+          <div class="bar"><i id="top-bar"></i></div>
+          <b id="top-ma">0 мА</b>
+        </div>
+        <div class="power-row total">
+          <span>Итого</span>
+          <div class="bar"><i id="total-bar"></i></div>
+          <b><span id="total-ma">0</span> / <span id="budget-ma">4000</span> мА</b>
+        </div>
+        <p id="limited" class="warn hidden">Мощность урезана лимитом БП</p>
+      </section>
+    </section>
+
+    <section id="page-ambilight" class="page" hidden>
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>Ambilight</h2>
+            <p class="meta">Задняя лента · 49 диодов · захват основного монитора</p>
+          </div>
+          <span id="ambi-state" class="badge">выкл</span>
+        </div>
+
+        <div class="ambi-actions">
+          <button id="ambi-toggle" class="primary" type="button">Включить ambient</button>
+          <button id="ambi-test" class="ghost" type="button">Проверить захват</button>
+        </div>
+        <div class="status-strip inline">
+          <span id="ambi-backend-pill" class="pill">захват: —</span>
+          <span id="ambi-error-pill" class="pill hidden"></span>
+        </div>
+      </section>
+
+      <div class="grid">
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Что показывать</h2>
+              <p class="meta">Зоны считаются слева направо</p>
+            </div>
+          </div>
+
+          <label class="row">
+            <span>Вариант</span>
+            <select id="ambi-sample">
+              <option value="bottom">Нижняя часть</option>
+              <option value="stripes">Полосы по всему кадру</option>
+              <option value="average">Средний цвет</option>
+            </select>
+            <output></output>
+          </label>
+          <label class="row">
+            <span>Низ, %</span>
+            <input type="range" id="ambi-bottom-pct" min="5" max="100" step="5" value="35">
+            <output id="ambi-bottom-pct-v">35%</output>
+          </label>
+          <label class="row">
+            <span>Зоны</span>
+            <input type="range" id="ambi-zones" min="1" max="50" step="1" value="50">
+            <output id="ambi-zones-v">50</output>
+          </label>
+          <label class="row">
+            <span>FPS</span>
+            <input type="range" id="ambi-fps" min="1" max="60" step="1" value="30">
+            <output id="ambi-fps-v">30</output>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" id="ambi-reverse" checked>
+            <span>Реверс зон (лента начинается справа)</span>
+          </label>
+          <label class="row">
+            <span>Ширина</span>
+            <input type="number" id="ambi-max-width" min="320" max="1280" step="40" value="480">
+            <output>px</output>
+          </label>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Как светить</h2>
+              <p class="meta">Сглаживание и гамма применяются на плате</p>
+            </div>
+          </div>
+
+          <label class="row">
+            <span>Яркость</span>
+            <input type="range" id="ambi-brightness" min="0" max="100" value="80">
+            <output id="ambi-brightness-v">80%</output>
+          </label>
+          <label class="row">
+            <span>Сглаж.</span>
+            <input type="range" id="ambi-smoothing" min="0" max="1000" step="10" value="120">
+            <output id="ambi-smoothing-v">120 мс</output>
+          </label>
+          <label class="row">
+            <span>Гамма</span>
+            <input type="range" id="ambi-gamma" min="10" max="30" step="1" value="22">
+            <output id="ambi-gamma-v">2.2</output>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" id="ambi-black-off" checked>
+            <span>Чёрный кадр — выключить ленту</span>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" id="ambi-preview">
+            <span>Показывать предпросмотр здесь</span>
+          </label>
+        </section>
+      </div>
+
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>Предпросмотр</h2>
+            <p class="meta">50 зон в том виде, в котором их видит плата</p>
+          </div>
+        </div>
+        <div id="ambi-preview-strip" class="swatches" aria-label="Предпросмотр зон"></div>
+        <p class="hint">Предпросмотр выключен, пока не включён тумблер и режим ambient. Он не влияет на ленту.</p>
+      </section>
+    </section>
+
+    <section id="page-setup" class="page" hidden>
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>Экран</h2>
+            <p class="meta">Яркость и сон платы, сохраняются в NVS</p>
+          </div>
+          <span id="sleep-badge-setup" class="badge">бодрствует</span>
+        </div>
+
+        <label class="row">
+          <span>Яркость</span>
+          <input type="range" id="lcd-brightness" min="0" max="100" value="100">
+          <output id="lcd-brightness-v">100%</output>
+        </label>
+        <label class="row">
+          <span>Сон, с</span>
+          <input type="number" id="sleep-after" min="10" max="86400" step="10" value="600">
+          <output>секунд</output>
+        </label>
+        <label class="row">
+          <span>Переход</span>
+          <input type="range" id="transition-ms" min="0" max="3000" step="50" value="300">
+          <output id="transition-ms-v">300 мс</output>
+        </label>
+        <p class="meta">Сон наступает, когда ПК оффлайн и энкодер не трогали указанное время. Режим «Desk» продолжает гореть. Переход — плавность включения и выключения лент.</p>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>Энкодер</h2>
+            <p class="meta">Привязки жестов и тайминги, применяются без перезагрузки</p>
+          </div>
+          <button id="enc-reset" class="ghost" type="button">По умолчанию</button>
+        </div>
+
+        <div class="grid">
+          <div>
+            <label class="row">
+              <span>Вращение</span>
+              <select id="enc-rotate" data-rotate="1"></select>
+              <output></output>
+            </label>
+            <label class="row">
+              <span>Удерж. + вращ.</span>
+              <select id="enc-hold-rotate" data-rotate="1"></select>
+              <output></output>
+            </label>
+            <label class="row">
+              <span>Клик</span>
+              <select id="enc-click"></select>
+              <output></output>
+            </label>
+            <label class="row">
+              <span>Двойной клик</span>
+              <select id="enc-double"></select>
+              <output></output>
+            </label>
+          </div>
+          <div>
+            <label class="row">
+              <span>Тройной клик</span>
+              <select id="enc-triple"></select>
+              <output></output>
+            </label>
+            <label class="row">
+              <span>Долгое нажатие</span>
+              <select id="enc-long"></select>
+              <output></output>
+            </label>
+            <label class="row">
+              <span>Клик + удерж.</span>
+              <select id="enc-click-hold"></select>
+              <output></output>
+            </label>
+            <label class="row">
+              <span>Шаг громкости</span>
+              <input type="number" id="enc-volume-step" min="1" max="10" step="1" value="2">
+              <output>%</output>
+            </label>
+          </div>
+        </div>
+
+        <div class="grid">
+          <div>
+            <label class="row">
+              <span>Двойной, мс</span>
+              <input type="number" id="enc-double-ms" min="150" max="600" step="10" value="320">
+              <output>мс</output>
+            </label>
+            <label class="row">
+              <span>Тройной, мс</span>
+              <input type="number" id="enc-triple-ms" min="300" max="1000" step="10" value="600">
+              <output>мс</output>
+            </label>
+            <label class="row">
+              <span>Долгое, мс</span>
+              <input type="number" id="enc-long-ms" min="300" max="1500" step="10" value="700">
+              <output>мс</output>
+            </label>
+          </div>
+          <div>
+            <label class="row">
+              <span>Удерж. после клика</span>
+              <input type="number" id="enc-click-hold-ms" min="300" max="1500" step="10" value="700">
+              <output>мс</output>
+            </label>
+            <label class="row">
+              <span>Окно клик→удерж.</span>
+              <input type="number" id="enc-click-hold-window" min="150" max="800" step="10" value="400">
+              <output>мс</output>
+            </label>
+            <label class="check-row">
+              <input type="checkbox" id="enc-volume-accel" checked>
+              <span>Ускорение громкости</span>
+            </label>
+            <label class="check-row">
+              <input type="checkbox" id="enc-invert">
+              <span>Инвертировать вращение</span>
+            </label>
+          </div>
+        </div>
+
+        <p class="hint">Двойной клик открывает меню; если тройной клик занят, меню открывается с задержкой до окна тройного клика. Для вращения доступны только «Громкость» и «След/пред», остальные действия — для кликов.</p>
+      </section>
+    </section>
+
+    <section id="page-metrics" class="page" hidden>
+      <section class="card soon">
+        <div class="card-head">
+          <div>
+            <h2>Метрики</h2>
+            <p class="meta">Система ПК и экран платы</p>
+          </div>
+          <span class="badge soon-badge">скоро</span>
+        </div>
+        <p class="soon-lead">Страница появится после переработки метрик. Сейчас webui не показывает системные данные, а на плате остаются старые шесть строк.</p>
+        <ul class="soon-list">
+          <li>CPU с turbo-ядрами, GPU с VRAM и ваттами</li>
+          <li>Свободная RAM, swap, диск без swap, zram</li>
+          <li>Порядок, единицы и цвета полос</li>
+          <li>Три метрики на главном экране платы</li>
+        </ul>
+      </section>
+    </section>
+
+    <section id="page-network" class="page" hidden>
+      <section class="card soon">
+        <div class="card-head">
+          <div>
+            <h2>Сеть</h2>
+            <p class="meta">Приём и отдача</p>
+          </div>
+          <span class="badge soon-badge">скоро</span>
+        </div>
+        <p class="soon-lead">Отдельная страница с графиком появится вместе с новыми метриками.</p>
+        <ul class="soon-list">
+          <li>Один график RX/TX</li>
+          <li>Текущие значения и суммы за всё время</li>
+          <li>Имя интерфейса и скорость линка</li>
+        </ul>
+      </section>
+    </section>
+
+    <section id="page-board" class="page" hidden>
+      <section class="card soon">
+        <div class="card-head">
+          <div>
+            <h2>Плата</h2>
+            <p class="meta">Здоровье ESP32 и компоненты</p>
+          </div>
+          <span class="badge soon-badge">скоро</span>
+        </div>
+        <p class="soon-lead">Страница появится после добавления метрик платы в прошивку.</p>
+        <ul class="soon-list">
+          <li>Температура чипа, uptime, heap, RSSI</li>
+          <li>Флаги наличия энкодера, экрана и лент</li>
+          <li>Задел под умный дом</li>
+        </ul>
+      </section>
+    </section>
+  </main>
+
+  <div id="prompt-toast" class="prompt-toast hidden" role="status" aria-live="polite">
+    <span id="prompt-text">Вернуть верхнюю ленту?</span>
+    <button id="prompt-action" type="button">Вернуть</button>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  <script src="app.js"></script>
+</body>
+</html>

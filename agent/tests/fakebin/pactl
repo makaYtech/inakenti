@@ -1,0 +1,8 @@
+#!/bin/bash
+# Только `pactl subscribe`: печатает событие, когда меняется громкость
+V="$FAKE_DIR/vol"; prev=""
+while true; do
+  cur=$(cat "$V" 2>/dev/null)
+  if [ "$cur" != "$prev" ]; then echo "Event 'change' on sink #1"; prev="$cur"; fi
+  sleep 0.2
+done

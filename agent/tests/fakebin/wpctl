@@ -1,0 +1,9 @@
+#!/bin/bash
+V="$FAKE_DIR/vol"; [ -f "$V" ] || echo 42 > "$V"
+case "$1" in
+  get-volume) printf 'Volume: 0.%02d\n' "$(cat "$V")" ;;
+  set-volume)
+    arg="${@: -1}"; n="${arg%\%*}"; sign="${arg: -1}"; cur=$(cat "$V")
+    if [ "$sign" = "+" ]; then echo $((cur + n)) > "$V"; else echo $((cur - n)) > "$V"; fi
+    echo "vol $arg" >> "$FAKE_DIR/calls.log" ;;
+esac
