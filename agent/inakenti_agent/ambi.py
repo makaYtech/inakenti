@@ -8,11 +8,15 @@ import socket
 import time
 from typing import Awaitable, Callable
 
-from .capture import CaptureError, GrimCapture, choose_output, niri_outputs, sample_zones
+from .capture import (CaptureError, GrimCapture, ScreenCapture, choose_output,
+                      find_screencap, niri_outputs, sample_zones)
 from .config import Config
 
 log = logging.getLogger("ambi")
 PROTO = 1
+# Плата-лент перерисовывает ленту раз в LIGHT_FRAME_MS (33 мс), поэтому
+# кадры чаще ~30/с всё равно не попадут на ленту — только сожгут CPU и сеть.
+MAX_RENDER_FPS = 30
 
 DEFAULTS = {
     "output": "auto",
@@ -111,9 +115,11 @@ class Ambi:
             if self.cfg.ambi == "fake":
                 await self._set_status(True, "fake", None)
                 return
-            cap = GrimCapture(out, self.config["max_width"], self.config["sample"],
-                              self.config["bottom_pct"])
-            await cap.grab()
+            cap = await self._make_capture(out)
+            try:
+                await cap.grab()
+            finally:
+                await cap.close()
             await self._set_status(True, cap.backend, None)
         except CaptureError as e:
             await self._set_status(False, None, e.code)
@@ -143,7 +149,35 @@ class Ambi:
             self._task = asyncio.create_task(self._run(self._zones))
 
     def _backend_hint(self) -> str:
-        return "fake" if self.cfg.ambi == "fake" else "grim"
+        if self.cfg.ambi == "fake":
+            return "fake"
+        want = (self.cfg.capture or "auto").lower()
+        if want != "grim" and find_screencap():
+            return "screencap"
+        return "grim"
+
+    def _capture_fps(self) -> int:
+        return max(1, min(int(self.config["fps"]), MAX_RENDER_FPS))
+
+    async def _make_capture(self, out):
+        """Выбрать backend: screencap (быстрый) или grim (запасной)."""
+        want = (self.cfg.capture or "auto").lower()
+        if want != "grim":
+            exe = find_screencap()
+            if exe:
+                cap = ScreenCapture(out, self.config["max_width"], self.config["sample"],
+                                    self.config["bottom_pct"], self._capture_fps(), exe)
+                try:
+                    await cap.grab()          # убеждаемся, что backend реально отдаёт кадр
+                    return cap
+                except CaptureError as e:
+                    log.warning("ambilight: screencap не пошёл (%s), беру grim",
+                                e.detail or e.code)
+                    await cap.close()
+            elif want == "screencap":
+                log.warning("ambilight: screencap не собран (agent/native/build.sh), беру grim")
+        return GrimCapture(out, self.config["max_width"], self.config["sample"],
+                           self.config["bottom_pct"])
 
     async def _set_status(self, ok: bool, backend: str | None, error: str | None):
         key = (ok, backend or "", error or "")
@@ -175,6 +209,7 @@ class Ambi:
     # ------------------------------------------------------------ настоящий захват
     async def _run_real(self, zones: int):
         sock = None
+        cap = None
         try:
             sock, addr = await self._udp_socket()
         except OSError as e:
@@ -194,26 +229,29 @@ class Ambi:
                         log.warning("ambilight: захватываю %s (%dx%d), а не %s",
                                     out.name, out.w, out.h, self.config["output"])
                         warned = True
-                    cap = GrimCapture(out, self.config["max_width"], self.config["sample"],
-                                      self.config["bottom_pct"])
+                    cap = await self._make_capture(out)
                     log.info("ambilight: %s, выход %s (%dx%d), %s, %d зон",
                              cap.backend, out.name, out.w, out.h, self.config["sample"], zones)
                     await self._set_status(True, cap.backend, None)
 
-                    while True:
-                        target = 1.0 / max(1, self.config["fps"])
-                        t0 = time.monotonic()
-                        frame = await cap.grab()
-                        cols = sample_zones(frame, zones, self.config["sample"],
-                                            self.config["bottom_pct"])
-                        try:
-                            sock.sendto(build_frame(self._seq, cols, []), addr)
-                        except (BlockingIOError, OSError):
-                            pass
-                        self._seq = (self._seq + 1) & 0xFFFF
-                        delay = target - (time.monotonic() - t0)
-                        if delay > 0:
-                            await asyncio.sleep(delay)
+                    try:
+                        while True:
+                            target = 1.0 / self._capture_fps()
+                            t0 = time.monotonic()
+                            frame = await cap.grab()
+                            cols = sample_zones(frame, zones, self.config["sample"],
+                                                self.config["bottom_pct"])
+                            try:
+                                sock.sendto(build_frame(self._seq, cols, []), addr)
+                            except (BlockingIOError, OSError):
+                                pass
+                            self._seq = (self._seq + 1) & 0xFFFF
+                            delay = target - (time.monotonic() - t0)
+                            if delay > 0:
+                                await asyncio.sleep(delay)
+                    finally:
+                        await cap.close()
+                        cap = None
                 except asyncio.CancelledError:
                     raise
                 except CaptureError as e:
@@ -229,7 +267,10 @@ class Ambi:
                     await self._set_status(False, None, "capture_unavailable")
                     await asyncio.sleep(2)
         finally:
-            sock.close()
+            if cap is not None:
+                await cap.close()
+            if sock is not None:
+                sock.close()
 
     # ------------------------------------------------------------ фейковый источник
     async def _run_fake(self, zones: int):

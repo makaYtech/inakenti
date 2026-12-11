@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import sys
 
 from . import __version__
@@ -28,6 +29,9 @@ def main() -> int:
     r.add_argument("--no-spotify", action="store_true", help="без лайков")
     r.add_argument("--ambi", choices=("auto", "grim", "fake", "off"), default="auto",
                    help="источник кадров ambilight: auto/grim — захват экрана, fake — радуга, off — выключено")
+    r.add_argument("--capture", choices=("auto", "screencap", "grim"),
+                   default=os.environ.get("INAKENTI_CAPTURE", "auto"),
+                   help="backend захвата: auto — screencap (если собран), иначе grim")
 
     sub.add_parser("probe", parents=[common], help="разово показать, что агент видит в системе (без платы)")
     sub.add_parser("spotify-login", parents=[common], help="один раз авторизоваться в Spotify")
@@ -42,7 +46,6 @@ def main() -> int:
     env = load_env()
     logging.getLogger("agent").debug("env: %s", env)
 
-    import os
     cfg = Config(verbose=args.verbose)
     if cmd == "run":
         cfg.device = args.device or os.environ.get("INAKENTI_DEVICE") or cfg.device
@@ -51,6 +54,7 @@ def main() -> int:
         cfg.metrics_interval, cfg.idle_timeout = args.metrics_interval, args.idle_timeout
         cfg.disk_path, cfg.use_idle = args.disk, not args.no_idle
         cfg.use_spotify, cfg.ambi = not args.no_spotify, args.ambi
+        cfg.capture = args.capture
         from .app import Agent
         print(f"inakenti agent {__version__}, плата: {cfg.device}")
         asyncio.run(Agent(cfg).run())

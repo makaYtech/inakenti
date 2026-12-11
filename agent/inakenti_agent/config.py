@@ -47,6 +47,8 @@ class Config:
     use_idle: bool = True
     use_spotify: bool = True
     ambi: str = "auto"                       # auto | grim | fake | off
+    # Чем снимать экран: auto — screencap, если собран, иначе grim.
+    capture: str = "auto"                    # auto | screencap | grim
     verbose: bool = False
     spotify_scope: str = "user-library-read user-library-modify"
     spotify_cache: str = field(default_factory=lambda: os.path.expanduser("~/spotify_cache"))

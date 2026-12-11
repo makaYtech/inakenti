@@ -7,3 +7,5 @@ spotify_cache
 venv/
 .venv/
 .pio/
+agent/bin/
+agent/native/gen/

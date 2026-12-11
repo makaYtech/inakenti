@@ -328,6 +328,11 @@ static void showStrip(Adafruit_NeoPixel& strip, int count, const Rgb* px, float 
                                        (uint8_t)(px[i].b * k)));
   }
   strip.show();
+  // Повторная передача того же кадра. На длинной линии (и особенно после
+  // пайки/перереза) одиночный битый бит оставляет один диод или хвост
+  // случайного цвета, а нулевой кадр — не гасит их. canShow() внутри show()
+  // сам выдерживает паузу-сброс >50 мкс, так что второй кадр безопасен.
+  strip.show();
 }
 
 static bool fadeStrip(Rgb* out, const Rgb* target, int n, bool& active, bool& valid, uint32_t dt) {
@@ -510,7 +515,8 @@ static void loadAmbi() {
   if (ambiCfg.gammaX10 < 10 || ambiCfg.gammaX10 > 30) ambiCfg.gammaX10 = 22;
   if (ambiCfg.brightness > 100) ambiCfg.brightness = 80;
   if (ambiCfg.smoothingMs > 1000) ambiCfg.smoothingMs = 120;
-  if (ambiCfg.zones < 1 || ambiCfg.zones > LED_BACK_COUNT) ambiCfg.zones = LED_BACK_COUNT;
+  // zones — число зон сэмплирования (1..64), не число диодов.
+  if (ambiCfg.zones < 1 || ambiCfg.zones > 64) ambiCfg.zones = LED_BACK_COUNT;
   if (transitionMs < 0) transitionMs = 0;
   if (transitionMs > 3000) transitionMs = 3000;
 }
@@ -633,6 +639,7 @@ static void applyLc(const uint8_t* buf, int len, const IPAddress& from) {
     ambiCfg.brightness = buf[8];
     ambiCfg.blackOff = buf[9] != 0;
     ambiCfg.zones = buf[10];
+    if (ambiCfg.zones < 1 || ambiCfg.zones > 64) ambiCfg.zones = LED_BACK_COUNT;
     ambiCfg.reverse = buf[11] != 0;
     ambiCfg.maxWidth = (uint16_t)buf[12] | ((uint16_t)buf[13] << 8);
     transitionMs = (int)((uint16_t)buf[14] | ((uint16_t)buf[15] << 8));
@@ -797,7 +804,8 @@ void loop() {
   for (;;) {
     int avail = ikUdp.parsePacket();
     if (avail <= 0) break;
-    uint8_t buf[384];
+    // 7 + 3*(64+64) = 391: с запасом на максимальный кадр IK.
+    uint8_t buf[400];
     if (avail > (int)sizeof buf) {
       while (ikUdp.available()) ikUdp.read();
       continue;

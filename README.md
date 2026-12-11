@@ -18,7 +18,7 @@ emulator/           эмулятор платы на Python, работает б
 firmware/           PlatformIO-проект: env inakenti (кеша), inakenti-leds (ленты), inakenti-local (одна плата)
 legacy/             старый код (Искра + serial), см. ниже
 agent/              ПК-агент на Python (этап 2), см. agent/README.md
-ambi/               захват экрана (план; первая версия — Python в агенте)
+agent/native/       C-хелпер screencap (постоянный wlr-screencopy) для ambilight
 ```
 
 ## Старый код в legacy/

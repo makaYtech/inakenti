@@ -127,7 +127,7 @@
 {
   "enabled": true,
   "auto": true,
-  "output": "DP-4",
+  "output": "auto",
   "sample": "bottom",
   "bottom_pct": 35,
   "zones": 50,
@@ -188,7 +188,7 @@ Webui просит плату проверить захват. Плата пер
 Новое сообщение: агент сообщает, удался ли захват.
 
 ```json
-{"t":"ambi.status","ok":true,"backend":"wf-recorder","error":null}
+{"t":"ambi.status","ok":true,"backend":"screencap","error":null}
 {"t":"ambi.status","ok":false,"backend":null,"error":"capture_unavailable"}
 ```
 
@@ -241,7 +241,7 @@ Webui просит плату проверить захват. Плата пер
 {
   "t": "ambi.config",
   "config": {
-    "output": "DP-4",
+    "output": "auto",
     "sample": "bottom",
     "bottom_pct": 35,
     "zones": 50,
@@ -322,7 +322,7 @@ Webui просит плату проверить захват. Плата пер
   "active": true,
   "capture": true,
   "stale": false,
-  "backend": "wf-recorder",
+  "backend": "screencap",
   "fps": 30,
   "zones": 50,
   "error": null
@@ -541,20 +541,20 @@ Webui просит плату проверить захват. Плата пер
 Плата → агент:
 
 ```json
-{"t":"ambi.config","config":{"output":"DP-4","sample":"bottom","bottom_pct":35,"zones":50,"reverse":true,"fps":30,"max_width":480}}
+{"t":"ambi.config","config":{"output":"auto","sample":"bottom","bottom_pct":35,"zones":50,"reverse":true,"fps":30,"max_width":480}}
 {"t":"ambi","on":true,"fps":30,"left":{"zones":50},"right":{"zones":0}}
 ```
 
 Агент → плата:
 
 ```json
-{"t":"ambi.status","ok":true,"backend":"wf-recorder","error":null}
+{"t":"ambi.status","ok":true,"backend":"screencap","error":null}
 ```
 
 Плата → все:
 
 ```json
-{"t":"state","scene":"normal","lights":{"back":{"mode":"ambilight"}},"ambi":{"enabled":true,"active":true,"capture":true,"stale":false,"backend":"wf-recorder","fps":30,"zones":50,"error":null}}
+{"t":"state","scene":"normal","lights":{"back":{"mode":"ambilight"}},"ambi":{"enabled":true,"active":true,"capture":true,"stale":false,"backend":"screencap","fps":30,"zones":50,"error":null}}
 ```
 
 Включить desk во время ambient:

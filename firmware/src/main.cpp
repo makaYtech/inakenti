@@ -1922,6 +1922,9 @@ static void showStrip(Adafruit_NeoPixel& strip, int count, const Rgb* px, float 
                                        (uint8_t)(px[i].b * k)));
   }
   strip.show();
+  // Второй кадр после паузы-сброса: чинит одиночный битый бит на длинной
+  // линии (иначе один диод/хвост залипает случайным цветом).
+  strip.show();
 }
 #endif
 
@@ -2479,8 +2482,10 @@ static void loadAmbiConfig() {
   if (ambiCfg.sample > 2) ambiCfg.sample = 1;
   ambiCfg.bottomPct = uiPrefs.getUChar("a_bpct", 35);
   if (ambiCfg.bottomPct < 5 || ambiCfg.bottomPct > 100) ambiCfg.bottomPct = 35;
+  // zones — разрешение сэмплирования (1..64), а не число диодов:
+  // плата-лент интерполирует зоны на свои 49 светодиодов.
   ambiCfg.zones = uiPrefs.getUChar("a_zones", LED_BACK_COUNT);
-  if (ambiCfg.zones < 1 || ambiCfg.zones > LED_BACK_COUNT) ambiCfg.zones = LED_BACK_COUNT;
+  if (ambiCfg.zones < 1 || ambiCfg.zones > 64) ambiCfg.zones = LED_BACK_COUNT;
   ambiCfg.reverse = uiPrefs.getBool("a_rev", true);
   ambiCfg.fps = uiPrefs.getUChar("a_fps", 30);
   if (ambiCfg.fps < 1 || ambiCfg.fps > 60) ambiCfg.fps = 30;
@@ -2903,9 +2908,9 @@ static const char* applyConfig(JsonVariantConst d) {
     }
     JsonVariantConst zn = c["zones"];
     if (!zn.isNull()) {
-      if (!zn.is<int>()) return "ambi.zones: 1..50";
+      if (!zn.is<int>()) return "ambi.zones: 1..64";
       int x = zn.as<int>();
-      if (x < 1 || x > LED_BACK_COUNT) return "ambi.zones: 1..50";
+      if (x < 1 || x > 64) return "ambi.zones: 1..64";
       ambiCfg.zones = x;
     }
     JsonVariantConst rv = c["reverse"];

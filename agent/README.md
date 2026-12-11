@@ -74,7 +74,20 @@ spawn-at-startup "sh" "-c" "cd ~/inakenti/agent && exec .venv/bin/python -m inak
 
 ## Ambilight
 
-По умолчанию `--ambi auto`: агент захватывает основной монитор через `grim` (нужен пакет `grim` и работающий `niri`), режет кадр на 50 зон и шлёт UDP-кадры на плату. Выход `auto` — самый большой включённый монитор; конкретное имя можно задать в webui на странице «Ambilight». `--ambi fake` оставляет тестовую радугу, `--ambi off` полностью выключает захват.
+По умолчанию `--ambi auto`: агент захватывает основной монитор, режет кадр на 50 зон и шлёт UDP-кадры на плату. Выход `auto` — самый большой включённый монитор; конкретное имя можно задать в webui на странице «Ambilight». `--ambi fake` оставляет тестовую радугу, `--ambi off` полностью выключает захват.
+
+Чем снимать экран, выбирает `--capture auto|screencap|grim` (или `INAKENTI_CAPTURE`):
+
+- `screencap` — постоянный клиент `wlr-screencopy` (`agent/native/screencap.c`). Один процесс на весь захват, уменьшение кадра в C, в pipe едет только RGB. Быстрее и экономнее `grim`; включается автоматически, если helper собран.
+- `grim` — запасной вариант, процесс на каждый кадр. Нужен пакет `grim` и работающий `niri`.
+
+Собрать helper (нужны `cc`, `wayland-scanner`, `wayland-client`; XML протоколов лежит в `agent/native/protocols`):
+
+```
+./agent/native/build.sh        # получится agent/bin/screencap
+```
+
+Без собранного helper'а агент молча откатится на `grim`.
 
 ## Тесты
 

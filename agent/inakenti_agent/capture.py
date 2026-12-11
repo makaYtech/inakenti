@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 import shutil
+import struct
 from dataclasses import dataclass
+from pathlib import Path
 
 log = logging.getLogger("capture")
 
@@ -222,3 +225,111 @@ class GrimCapture:
             code = "permission_denied" if "permission" in detail.lower() else "backend_crashed"
             raise CaptureError(code, detail)
         return parse_ppm(out)
+
+    async def close(self):
+        """У grim на каждый кадр свой процесс — закрывать нечего."""
+
+
+# ---------------------------------------------------------------- screencap
+# Постоянный клиент wlr-screencopy (agent/native/screencap.c). Один процесс
+# на весь захват: кадр уже уменьшен в C и отдаётся заголовком + RGB.
+#
+# Почему это лучше grim: grim запускается и подключается к Wayland на каждый
+# кадр, сам масштабирует полноразмерный кадр и отдаёт PPM. Здесь процесс живёт
+# всё время, масштабирование — один проход по shm-буферу, а в pipe едет только
+# маленький RGB-кадр. На 2560x1440 это ~75 fps против ~5 у grim при меньшем
+# расходе CPU.
+_SCREENCAP_MAGIC = b"SC"
+
+
+def find_screencap() -> str | None:
+    """Путь к собранному helper'у или None."""
+    env = os.environ.get("INAKENTI_SCREENCAP")
+    if env:
+        return env if os.access(env, os.X_OK) else None
+    local = Path(__file__).resolve().parents[1] / "bin" / "screencap"
+    if local.is_file() and os.access(local, os.X_OK):
+        return str(local)
+    return shutil.which("screencap")
+
+
+class ScreenCapture:
+    backend = "screencap"
+
+    def __init__(self, output: Output, max_width: int, sample: str, bottom_pct: int,
+                 fps: int, exe: str):
+        self.output = output
+        self.max_width = max(320, min(1280, int(max_width)))
+        self.sample = sample
+        self.bottom_pct = bottom_pct
+        self.fps = max(1, min(240, int(fps)))
+        self.exe = exe
+        self._proc: asyncio.subprocess.Process | None = None
+        self._err_task: asyncio.Task | None = None
+
+    async def _start(self):
+        self._proc = await asyncio.create_subprocess_exec(
+            self.exe, "-o", self.output.name, "-w", str(self.max_width),
+            "-r", str(self.fps),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        self._err_task = asyncio.create_task(self._drain_stderr())
+
+    async def _drain_stderr(self):
+        proc = self._proc
+        if not proc or not proc.stderr:
+            return
+        try:
+            while True:
+                line = await proc.stderr.readline()
+                if not line:
+                    return
+                text = line.decode("utf-8", "replace").strip()
+                if text:
+                    log.debug("screencap: %s", text)
+        except (asyncio.CancelledError, Exception):
+            return
+
+    async def grab(self) -> Frame:
+        if self._proc is None or self._proc.returncode is not None:
+            await self.close()
+            try:
+                await self._start()
+            except OSError as e:
+                raise CaptureError("capture_unavailable", f"screencap: {e}") from e
+        try:
+            head = await self._proc.stdout.readexactly(6)
+            if head[:2] != _SCREENCAP_MAGIC:
+                raise CaptureError("backend_crashed", "screencap: битый заголовок")
+            w, h = struct.unpack("<HH", head[2:])
+            if w <= 0 or h <= 0:
+                raise CaptureError("backend_crashed", "screencap: пустой кадр")
+            data = await self._proc.stdout.readexactly(w * h * 3)
+        except asyncio.IncompleteReadError as e:
+            raise CaptureError("backend_crashed", "screencap завершился") from e
+        except (BrokenPipeError, ConnectionResetError) as e:
+            raise CaptureError("backend_crashed", f"screencap: {e}") from e
+        return Frame(w, h, data)
+
+    async def close(self):
+        proc, self._proc = self._proc, None
+        task, self._err_task = self._err_task, None
+        if proc and proc.returncode is None:
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), 1.0)
+            except asyncio.TimeoutError:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+        if task:
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
