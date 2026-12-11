@@ -66,6 +66,7 @@ const AMBI_DEFAULTS = {
   brightness: 80,
   black_off: true,
   max_width: 480,
+  color_invert: false,
   preview: false,
 };
 let ambiCfg = { ...AMBI_DEFAULTS };
@@ -238,6 +239,8 @@ function applyAmbiConfig(cfg) {
   if (black) black.checked = !!ambiCfg.black_off;
   const prev = $("ambi-preview");
   if (prev) prev.checked = !!ambiCfg.preview;
+  const inv = $("ambi-invert");
+  if (inv) inv.checked = !!ambiCfg.color_invert;
 
   setOut("ambi-bottom-pct-v", `${ambiCfg.bottom_pct}%`);
   setOut("ambi-zones-v", String(ambiCfg.zones));
@@ -285,7 +288,6 @@ function isBackAmbi() {
 
 function readAmbiControls() {
   return {
-    enabled: !!ambiCfg.enabled,
     auto: !!ambiCfg.auto,
     output: ambiCfg.output || "auto",
     sample: $("ambi-sample").value,
@@ -298,6 +300,7 @@ function readAmbiControls() {
     brightness: Number($("ambi-brightness").value),
     black_off: $("ambi-black-off").checked,
     max_width: Number($("ambi-max-width").value),
+    color_invert: $("ambi-invert").checked,
     preview: $("ambi-preview").checked,
   };
 }
@@ -367,7 +370,7 @@ function bindAmbilight() {
     });
   }
 
-  for (const id of ["ambi-reverse", "ambi-black-off", "ambi-preview"]) {
+  for (const id of ["ambi-reverse", "ambi-black-off", "ambi-invert", "ambi-preview"]) {
     $(id).addEventListener("change", () => sendAmbiConfig(0));
   }
 

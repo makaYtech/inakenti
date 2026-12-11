@@ -255,6 +255,7 @@ struct AmbiCfg {
   uint8_t brightness = 80;     // 0..100
   bool blackOff = true;
   uint16_t maxWidth = 480;
+  bool colorInvert = false;    // инверсия RGB: если кадр приходит «наоборот»
   bool preview = false;
 };
 
@@ -326,6 +327,7 @@ LightMode ledsTopMode = LightMode::Off;
 bool ledsAmbiActive = false;
 bool ledsAmbiStale = false;
 bool ledsArmed = false;
+bool ledsIpPending = false;   // найденный адрес ждёт сохранения в NVS
 #else
 WiFiUDP ambiUdp;
 #endif
@@ -350,6 +352,7 @@ char sourceId[SOURCE_ID_LEN] = "";
 
 // ---------------------------------------------------------------- UI, сон и настройки
 Preferences uiPrefs;
+bool prefsBusy = false;  // true, пока какое-то хранилище Preferences открыто
 int sleepAfterS = 600;        // сон при оффлайн-ПК и бездействии
 int lcdBrightness = 100;      // 0..100, ШИМ на TFT_BLK
 bool sleeping = false;
@@ -1045,7 +1048,7 @@ static size_t buildState(char* buf, size_t cap) {
                   "\"enabled\":%s,\"auto\":%s,\"output\":\"%s\",\"sample\":\"%s\","
                   "\"bottom_pct\":%u,\"zones\":%u,\"reverse\":%s,\"fps\":%u,"
                   "\"smoothing_ms\":%u,\"gamma\":%u.%u,\"brightness\":%u,"
-                  "\"black_off\":%s,\"max_width\":%u,\"preview\":%s}},"
+                  "\"black_off\":%s,\"max_width\":%u,\"preview\":%s,\"color_invert\":%s}},"
                   "\"lights\":{"
                   "\"back\":{\"mode\":\"%s\",\"color\":\"%s\",\"brightness\":%u,\"speed\":%u},"
                   "\"top\":{\"mode\":\"%s\",\"color\":\"%s\",\"brightness\":%u,\"speed\":%u}},"
@@ -1070,6 +1073,7 @@ static size_t buildState(char* buf, size_t cap) {
                   (unsigned)(ambiCfg.gammaX10 / 10), (unsigned)(ambiCfg.gammaX10 % 10),
                   (unsigned)ambiCfg.brightness, ambiCfg.blackOff ? "true" : "false",
                   (unsigned)ambiCfg.maxWidth, ambiCfg.preview ? "true" : "false",
+                  ambiCfg.colorInvert ? "true" : "false",
                   modeName(backOut.mode), bc, (unsigned)backOut.brightness, (unsigned)backOut.speed,
                   modeName(topOut.mode), tc, (unsigned)topOut.brightness, (unsigned)topOut.speed,
                   modeName(backOut.mode), modeName(topOut.mode),
@@ -2025,7 +2029,11 @@ static void renderLights(uint32_t now) {
   lastLimited = backK < 0.999f || topK < 0.999f;
 }
 #else
-static void renderLights(uint32_t) {}   // лентами управляет вторая плата
+static void renderLights(uint32_t) {
+  // Кадры рисует вторая плата. Флаг снимаем: иначе loop каждый тик считает,
+  // что свет изменился, и заливает webui состоянием — отсюда рывки и мерцание.
+  lightsDirty = false;
+}
 #endif
 
 // Применить lights.set. Возвращает nullptr или текст ошибки.
@@ -2146,7 +2154,7 @@ static void sendLcScene() {
 }
 
 static void sendLcAmbi() {
-  uint8_t b[16];
+  uint8_t b[17];
   b[0] = 'L'; b[1] = 'C'; b[2] = 1; b[3] = 3;
   b[4] = ambiCfg.fps;
   b[5] = ambiCfg.smoothingMs & 0xFF; b[6] = ambiCfg.smoothingMs >> 8;
@@ -2157,6 +2165,7 @@ static void sendLcAmbi() {
   b[11] = ambiCfg.reverse ? 1 : 0;
   b[12] = ambiCfg.maxWidth & 0xFF; b[13] = ambiCfg.maxWidth >> 8;
   b[14] = transitionMs & 0xFF; b[15] = transitionMs >> 8;
+  b[16] = ambiCfg.colorInvert ? 1 : 0;
   sendLc(b, sizeof b);
 }
 
@@ -2175,10 +2184,17 @@ static void sendLedsInfo() {
 
 // Полная синхронизация: режимы, сцена, настройки ambi, ping.
 // Шлём при каждом изменении и раз в 2 с как keepalive/догон после ребута.
+// Сон кеши: плата-лент гасит выходы, не теряя запрошенное состояние.
+static void sendLcSleep() {
+  const uint8_t b[5] = {'L', 'C', 1, 5, (uint8_t)(sleeping ? 1 : 0)};
+  sendLc(b, sizeof b);
+}
+
 static void ledsSyncAll() {
   sendLcMode(false, lights.back);
   sendLcMode(true, lights.top);
   sendLcScene();
+  sendLcSleep();
   sendLcAmbi();
   const uint8_t ping[4] = {'L', 'C', 1, 4};
   sendLc(ping, sizeof ping);
@@ -2468,6 +2484,7 @@ static void loadAmbiConfig() {
   ambiCfg.maxWidth = uiPrefs.getUShort("a_maxw", 480);
   if (ambiCfg.maxWidth < 320 || ambiCfg.maxWidth > 1280) ambiCfg.maxWidth = 480;
   ambiCfg.preview = uiPrefs.getBool("a_prev", false);
+  ambiCfg.colorInvert = uiPrefs.getBool("a_inv", false);
   String out = uiPrefs.getString("a_out", "auto");
   copyStr(ambiCfg.output, sizeof ambiCfg.output, out.c_str());
   uiPrefs.end();
@@ -2488,6 +2505,7 @@ static void saveAmbiConfig() {
   uiPrefs.putBool("a_black", ambiCfg.blackOff);
   uiPrefs.putUShort("a_maxw", ambiCfg.maxWidth);
   uiPrefs.putBool("a_prev", ambiCfg.preview);
+  uiPrefs.putBool("a_inv", ambiCfg.colorInvert);
   uiPrefs.putString("a_out", ambiCfg.output);
   uiPrefs.end();
 }
@@ -2496,12 +2514,14 @@ static void saveAmbiConfig() {
 // LED 0 — правый край ленты. reverse=true: LED i берёт зону N-1-i.
 static void ambiMapZones(const uint8_t* zones, int n) {
   if (n <= 0) return;
+  const bool inv = ambiCfg.colorInvert;
   uint8_t maxv = 0;
   for (int z = 0; z < n; z++) {
     const uint8_t* p = zones + z * 3;
-    if (p[0] > maxv) maxv = p[0];
-    if (p[1] > maxv) maxv = p[1];
-    if (p[2] > maxv) maxv = p[2];
+    for (int c = 0; c < 3; c++) {
+      const uint8_t v = inv ? (uint8_t)(255 - p[c]) : p[c];
+      if (v > maxv) maxv = v;
+    }
   }
   const bool black = ambiCfg.blackOff && maxv < 8;
 
@@ -2520,9 +2540,13 @@ static void ambiMapZones(const uint8_t* zones, int n) {
     const float f = z - z0;
     const uint8_t* a = zones + z0 * 3;
     const uint8_t* b = zones + z1 * 3;
-    ambiTarget[i].r = (uint8_t)(a[0] + (b[0] - a[0]) * f + 0.5f);
-    ambiTarget[i].g = (uint8_t)(a[1] + (b[1] - a[1]) * f + 0.5f);
-    ambiTarget[i].b = (uint8_t)(a[2] + (b[2] - a[2]) * f + 0.5f);
+    uint8_t r = (uint8_t)(a[0] + (b[0] - a[0]) * f + 0.5f);
+    uint8_t g = (uint8_t)(a[1] + (b[1] - a[1]) * f + 0.5f);
+    uint8_t bl = (uint8_t)(a[2] + (b[2] - a[2]) * f + 0.5f);
+    if (inv) { r = 255 - r; g = 255 - g; bl = 255 - bl; }
+    ambiTarget[i].r = r;
+    ambiTarget[i].g = g;
+    ambiTarget[i].b = bl;
   }
 }
 
@@ -2585,10 +2609,7 @@ static void handleLtUdp(uint32_t now) {
     if (!ledsIpValid || ledsIp != from) {
       ledsIp = from;
       ledsIpValid = true;
-      if (uiPrefs.begin("ui", false)) {
-        uiPrefs.putString("l_ip", ledsIp.toString());
-        uiPrefs.end();
-      }
+      ledsIpPending = true;   // сохраним в NVS из loop, не трогая хранилище в UDP-обработчике
       Serial.printf("плата-лент найдена: %s\n", ledsIp.toString().c_str());
     }
     const bool wasOffline = !ledsOnline;
@@ -2836,10 +2857,11 @@ static const char* applyConfig(JsonVariantConst d) {
     JsonVariantConst en = c["enabled"];
     if (!en.isNull()) {
       if (!en.is<bool>()) return "ambi.enabled: bool";
-      lights.back.mode = en.as<bool>() ? LightMode::Ambilight : LightMode::Off;
-      lightsDirty = true;
-      lightsSavePending = true;
-      lightsSaveAt = millis();
+      // enabled приходит в каждом config.set (webui шлёт полный объект),
+      // поэтому реагируем только на реальную смену желаемого состояния.
+      const bool want = en.as<bool>();
+      const bool cur = lights.back.mode == LightMode::Ambilight;
+      if (want != cur) setAmbient(want, millis());
     }
     JsonVariantConst au = c["auto"];
     if (!au.isNull()) {
@@ -2927,6 +2949,11 @@ static const char* applyConfig(JsonVariantConst d) {
       if (!pv.is<bool>()) return "ambi.preview: bool";
       ambiCfg.preview = pv.as<bool>();
     }
+    JsonVariantConst iv = c["color_invert"];
+    if (!iv.isNull()) {
+      if (!iv.is<bool>()) return "ambi.color_invert: bool";
+      ambiCfg.colorInvert = iv.as<bool>();
+    }
 
     saveAmbiConfig();
     sendAmbiConfig();
@@ -2945,6 +2972,9 @@ static void wakeBoard(uint32_t now, const char* why) {
   redrawAll();
   lightsDirty = true;
   updateAmbiDemand();
+#ifdef LEDS_REMOTE
+  ledsSyncAll();
+#endif
   broadcastState();
   Serial.printf("проснулся: %s\n", why);
 }
@@ -2956,6 +2986,9 @@ static void updateSleep(uint32_t now) {
   applyLcdBacklight();
   lightsDirty = true;
   updateAmbiDemand();
+#ifdef LEDS_REMOTE
+  ledsSyncAll();
+#endif
   broadcastState();
   Serial.printf("сон: нет ПК и действий %d с, гаснут ленты и экран (desk остаётся)\n", sleepAfterS);
 }
@@ -3038,6 +3071,9 @@ void loop() {
   updateSleep(now);
 #ifdef LEDS_REMOTE
   handleLtUdp(now);
+  // Работа с лентой — на второй плате. Кеша не считает и не рендерит кадры,
+  // а только ждёт телеметрию и раз в 2 с досылает состояние. Никакого NVS
+  // и никаких лишних broadcast в горячем цикле — экран не должен мерцать.
   if (ledsOnline && (uint32_t)(now - ledsLastMs) > LED_TIMEOUT_MS) {
     ledsOnline = false;
     ledsAmbiActive = false;
@@ -3047,6 +3083,18 @@ void loop() {
     sendLedsInfo();
     broadcastState();
     Serial.println("плата-лент оффлайн (нет LT)");
+  }
+  if (ledsIpPending) {
+    ledsIpPending = false;
+    // Разово сохраняем найденный адрес. Только тут, не в каждом пакете LT.
+    if (!prefsBusy) {
+      prefsBusy = true;
+      if (uiPrefs.begin("ui", false)) {
+        uiPrefs.putString("l_ip", ledsIp.toString());
+        uiPrefs.end();
+      }
+      prefsBusy = false;
+    }
   }
   if ((uint32_t)(now - ledsLastSyncMs) >= 2000) ledsSyncAll();
 #else

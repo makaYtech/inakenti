@@ -445,8 +445,9 @@ Webui просит плату проверить захват. Плата пер
 |---|---|---|
 | 1 | `set_mode` | `side`(0 back,1 top), `mode`(1 байт), `r`,`g`,`b`, `brightness`, `speed` |
 | 2 | `set_scene` | `scene`(0 normal,1 desk,2 all_off) |
-| 3 | `set_ambi_cfg` | `fps`, `smoothing_ms`, `gamma×10`, `brightness`, `black_off`, `zones`, `reverse`, `max_width`, `transition_ms` |
+| 3 | `set_ambi_cfg` | `fps`, `smoothing_ms`, `gamma×10`, `brightness`, `black_off`, `zones`, `reverse`, `max_width`, `transition_ms`, `color_invert` |
 | 4 | `ping` | — (кеша раз в 2 с вместе с полной синхронизацией; плата-лент отвечает `LT`) |
+| 5 | `set_sleep` | `asleep`(0/1): кеша уснула, ленты гаснут; `lights` и сцена не меняются |
 
 Режимы (`mode`): `0 off`, `1 color`, `2 rainbow`, `3 chase`, `4 breathe`, `5 desk`, `6 ambilight`.
 Для задней ленты `desk` означает `off` (desk — сцена верхней).
@@ -456,6 +457,7 @@ Webui просит плату проверить захват. Плата пер
 - Кеша шлёт `set_mode`/`set_scene` при каждом действии пользователя/меню/сцены.
 - `set_ambi_cfg` — при изменении настроек ambilight в webui.
 - `transition_ms` едет в `set_ambi_cfg` (переходы выполняет плата-лент).
+- `color_invert` инвертирует RGB зон до проверки `black_off`: белый экран остаётся белым, а не гаснет как «чёрный кадр».
 
 ### 8.4. `LT` — телеметрия плата-лент → кеша (порт 4212)
 

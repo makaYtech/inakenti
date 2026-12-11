@@ -93,6 +93,7 @@ struct AmbiCfg {
   uint8_t zones = LED_BACK_COUNT;
   bool reverse = true;
   uint16_t maxWidth = 480;
+  bool colorInvert = false;
 };
 
 Lights lights;
@@ -114,6 +115,8 @@ bool lastLimited = false;
 
 // Пока не пришла ни одна команда/кадр, ленты не зажигаем (ТЗ, раздел 6).
 bool armed = false;
+// Кеша уснула: ленты гасим, но `lights`/сцену не трогаем. В NVS не пишем.
+bool asleep = false;
 
 Rgb ambiTarget[LED_BACK_COUNT];
 float ambiOut[LED_BACK_COUNT][3];
@@ -199,7 +202,9 @@ static LightCfg effectiveCfg(bool top) {
     c.speed = 50;
     return c;
   }
-  return top ? lights.top : lights.back;
+  LightCfg c = top ? lights.top : lights.back;
+  if (asleep) c.mode = LightMode::Off;   // как и на кеше: сон гасит, desk остаётся
+  return c;
 }
 
 // ---------------------------------------------------------------- гамма и сглаживание
@@ -357,7 +362,11 @@ static void renderLights(uint32_t now) {
   if (!armed) return;
   LightCfg backEff = effectiveCfg(false), topEff = effectiveCfg(true);
   const bool animated = isAnimated(backEff.mode) || isAnimated(topEff.mode) || backFade || topFade;
-  if (!lightsDirty && (!animated || now - lastLightMs < LIGHT_FRAME_MS)) return;
+  // Даже статичную картинку повторяем раз в 0.5 с: одиночный побитый кадр
+  // на длинной линии иначе залипает на ленте (после выключения остаётся
+  // последний пиксель/цвет). Раньше это лечилось повторными действиями в меню.
+  const uint32_t period = animated ? LIGHT_FRAME_MS : 500;
+  if (!lightsDirty && (uint32_t)(now - lastLightMs) < period) return;
   lightsDirty = false;
   lastLightMs = now;
 
@@ -469,6 +478,7 @@ static void saveStored() {
     prefs.putUChar("zones", ambiCfg.zones);
     prefs.putBool("rev", ambiCfg.reverse);
     prefs.putUShort("maxw", ambiCfg.maxWidth);
+    prefs.putBool("invert", ambiCfg.colorInvert);
     prefs.putUShort("trans", (uint16_t)transitionMs);
     prefs.end();
   }
@@ -483,6 +493,7 @@ static void loadAmbi() {
   ambiCfg.zones = prefs.getUChar("zones", LED_BACK_COUNT);
   ambiCfg.reverse = prefs.getBool("rev", true);
   ambiCfg.maxWidth = prefs.getUShort("maxw", 480);
+  ambiCfg.colorInvert = prefs.getBool("invert", false);
   transitionMs = prefs.getUShort("trans", 300);
   prefs.end();
 
@@ -497,19 +508,39 @@ static void loadAmbi() {
 static void markDirty() {
   lightsDirty = true;
   telemetryNow = true;
+}
+
+// Кеша раз в 2 с присылает полное состояние. В NVS пишем только реальные
+// изменения, иначе флеш перезаписывается каждые 2 секунды и подтормаживает.
+static void markSave() {
   savePending = true;
   saveAt = millis();
+}
+
+static bool sameCfg(const LightCfg& a, const LightCfg& b) {
+  return a.mode == b.mode && a.r == b.r && a.g == b.g && a.b == b.b &&
+         a.brightness == b.brightness && a.speed == b.speed;
+}
+
+static bool sameAmbi(const AmbiCfg& a, const AmbiCfg& b) {
+  return a.fps == b.fps && a.smoothingMs == b.smoothingMs && a.gammaX10 == b.gammaX10 &&
+         a.brightness == b.brightness && a.blackOff == b.blackOff && a.zones == b.zones &&
+         a.reverse == b.reverse && a.maxWidth == b.maxWidth && a.colorInvert == b.colorInvert;
 }
 
 // ---------------------------------------------------------------- ambilight зоны
 static void ambiMapZones(const uint8_t* zones, int n) {
   if (n <= 0) return;
+  const bool inv = ambiCfg.colorInvert;
   uint8_t maxv = 0;
   for (int z = 0; z < n; z++) {
     const uint8_t* p = zones + z * 3;
-    if (p[0] > maxv) maxv = p[0];
-    if (p[1] > maxv) maxv = p[1];
-    if (p[2] > maxv) maxv = p[2];
+    // Инверсия до проверки «чёрный кадр»: иначе белый экран (0 после
+    // инверсии) принимался бы за чёрный и лента гасла бы.
+    for (int c = 0; c < 3; c++) {
+      const uint8_t v = inv ? (uint8_t)(255 - p[c]) : p[c];
+      if (v > maxv) maxv = v;
+    }
   }
   const bool black = ambiCfg.blackOff && maxv < 8;
 
@@ -528,9 +559,13 @@ static void ambiMapZones(const uint8_t* zones, int n) {
     const float f = z - z0;
     const uint8_t* a = zones + z0 * 3;
     const uint8_t* b = zones + z1 * 3;
-    ambiTarget[i].r = (uint8_t)(a[0] + (b[0] - a[0]) * f + 0.5f);
-    ambiTarget[i].g = (uint8_t)(a[1] + (b[1] - a[1]) * f + 0.5f);
-    ambiTarget[i].b = (uint8_t)(a[2] + (b[2] - a[2]) * f + 0.5f);
+    uint8_t r = (uint8_t)(a[0] + (b[0] - a[0]) * f + 0.5f);
+    uint8_t g = (uint8_t)(a[1] + (b[1] - a[1]) * f + 0.5f);
+    uint8_t bl = (uint8_t)(a[2] + (b[2] - a[2]) * f + 0.5f);
+    if (inv) { r = 255 - r; g = 255 - g; bl = 255 - bl; }
+    ambiTarget[i].r = r;
+    ambiTarget[i].g = g;
+    ambiTarget[i].b = bl;
   }
 }
 
@@ -562,17 +597,26 @@ static void applyLc(const uint8_t* buf, int len, const IPAddress& from) {
   const uint8_t type = buf[3];
   if (type == 1) {
     if (len < 3 + 8) return;
+    const LightCfg before = buf[4] == 1 ? lights.top : lights.back;
+    const Scene sceneBefore = scene;
     applyMode(buf[4], buf[5], buf[6], buf[7], buf[8], buf[9], buf[10]);
     armed = true;
     markDirty();
+    const bool changed = buf[4] == 1 ? !sameCfg(before, lights.top) : !sameCfg(before, lights.back);
+    if (changed || scene != sceneBefore) markSave();
   } else if (type == 2) {
     if (len < 5) return;
     const uint8_t s = buf[4];
-    scene = s <= 2 ? (Scene)s : Scene::Normal;
+    const Scene next = s <= 2 ? (Scene)s : Scene::Normal;
+    const bool changed = next != scene;
+    scene = next;
     armed = true;
     markDirty();
+    if (changed) markSave();
   } else if (type == 3) {
-    if (len < 3 + 1 + 12) return;
+    if (len < 3 + 1 + 13) return;
+    const AmbiCfg before = ambiCfg;
+    const int beforeTrans = transitionMs;
     ambiCfg.fps = buf[4];
     ambiCfg.smoothingMs = (uint16_t)buf[5] | ((uint16_t)buf[6] << 8);
     ambiCfg.gammaX10 = buf[7];
@@ -582,6 +626,7 @@ static void applyLc(const uint8_t* buf, int len, const IPAddress& from) {
     ambiCfg.reverse = buf[11] != 0;
     ambiCfg.maxWidth = (uint16_t)buf[12] | ((uint16_t)buf[13] << 8);
     transitionMs = (int)((uint16_t)buf[14] | ((uint16_t)buf[15] << 8));
+    ambiCfg.colorInvert = buf[16] != 0;
     if (ambiCfg.gammaX10 < 10 || ambiCfg.gammaX10 > 30) ambiCfg.gammaX10 = 22;
     if (ambiCfg.brightness > 100) ambiCfg.brightness = 80;
     if (ambiCfg.smoothingMs > 1000) ambiCfg.smoothingMs = 120;
@@ -589,9 +634,16 @@ static void applyLc(const uint8_t* buf, int len, const IPAddress& from) {
     ambiGammaLutX10 = 0;
     armed = true;
     markDirty();
+    if (!sameAmbi(before, ambiCfg) || transitionMs != beforeTrans) markSave();
   } else if (type == 4) {
     // ping: только обновляем адрес кеши и отвечаем телеметрией
     telemetryNow = true;
+  } else if (type == 5) {
+    // сон кеши: гасим ленты, состояние `lights`/сцену не меняем
+    if (len < 5) return;
+    asleep = buf[4] != 0;
+    armed = true;
+    markDirty();
   } else {
     return;
   }
@@ -699,12 +751,14 @@ void setup() {
   loadAmbi();
   ambiBuildGamma();
 
+  // Сеть поднимаем ДО UDP: `udp.begin()` регистрирует приём в lwip, а до
+  // инициализации TCP/IP-стека это роняет плату в перезагрузку.
+  setupWifi();
   ikUdp.begin(IK_PORT);
   lcUdp.begin(LC_PORT);
   ltUdp.begin(LT_PORT);
   Serial.printf("UDP: IK %d, LC %d, LT %d\n", IK_PORT, LC_PORT, LT_PORT);
 
-  setupWifi();
   if (MDNS.begin("inakenti-leds")) {
     MDNS.addService("inakenti", "udp", LT_PORT);
     Serial.println("mDNS: inakenti-leds.local");
