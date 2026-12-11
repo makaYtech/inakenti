@@ -74,7 +74,15 @@ def parse_ppm(data: bytes) -> Frame:
     w, h, maxv = vals
     if w <= 0 or h <= 0 or maxv != 255:
         raise CaptureError("backend_crashed", "неподдерживаемый PPM")
-    while pos < n and data[pos] in b" \t\r\n":
+    # После maxval по спецификации P6 идёт РОВНО один пробельный байт.
+    # Нельзя пропускать все подряд: первый пиксель может начинаться с
+    # 0x09/0x0a/0x0d/0x20, и тогда съедаются байты картинки — отсюда
+    # «кадр короче заголовка» и сдвиг цветов.
+    if pos >= n or data[pos] not in b" \t\r\n":
+        raise CaptureError("backend_crashed", "битый заголовок PPM")
+    if data[pos] == 0x0D and pos + 1 < n and data[pos + 1] == 0x0A:
+        pos += 2
+    else:
         pos += 1
     need = w * h * 3
     if len(data) - pos < need:

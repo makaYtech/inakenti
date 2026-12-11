@@ -45,7 +45,7 @@
 #define LED_MA_PER_CHANNEL 20
 #define LED_IDLE_MA 1
 #define LIGHT_FRAME_MS 33
-#define AMBI_STALE_MS 1000
+#define AMBI_STALE_MS 1500   // запас на редкие медленные кадры grim
 
 #ifndef CPU_MHZ
 #define CPU_MHZ 160
@@ -153,6 +153,16 @@ static inline uint8_t u8clamp(float v) {
   if (v <= 0) return 0;
   if (v >= 255) return 255;
   return (uint8_t)(v + 0.5f);
+}
+
+// Один шаг перехода. Шаг не меньше 1: иначе при малом dt/tau приращение
+// меньше 0.5 округлялось обратно к текущему значению, и лента застревала
+// на 1-2/255 (тусклый белый после desk) навсегда.
+static inline uint8_t fadeStep(uint8_t cur, float d, float a) {
+  float v = (float)cur + d * a;
+  if (d > 0 && v < (float)cur + 1.0f) v = (float)cur + 1.0f;
+  if (d < 0 && v > (float)cur - 1.0f) v = (float)cur - 1.0f;
+  return u8clamp(v);
 }
 
 static const char* modeName(LightMode m) {
@@ -342,9 +352,9 @@ static bool fadeStrip(Rgb* out, const Rgb* target, int n, bool& active, bool& va
       out[i] = target[i];
       continue;
     }
-    out[i].r = u8clamp((float)out[i].r + dr * a);
-    out[i].g = u8clamp((float)out[i].g + dg * a);
-    out[i].b = u8clamp((float)out[i].b + db * a);
+    out[i].r = fadeStep(out[i].r, dr, a);
+    out[i].g = fadeStep(out[i].g, dg, a);
+    out[i].b = fadeStep(out[i].b, db, a);
     moving = true;
   }
   if (!moving) active = false;
@@ -666,7 +676,10 @@ static void handleIk(const uint8_t* buf, int len, const IPAddress& from) {
 
   const uint16_t seq = (uint16_t)buf[3] | ((uint16_t)buf[4] << 8);
   const uint32_t now = millis();
-  if (ambiSeqValid && (uint32_t)(now - ambiLastFrameMs) < 2000) {
+  if (ambiSeqValid && (uint32_t)(now - ambiLastFrameMs) < 500) {
+    // В непрерывном потоке (кадры идут чаще 0.5 с) seq обязан расти:
+    // d<=0 — дубликат или опоздавший кадр. Если пауза была длиннее,
+    // это перезапуск агента, и seq мог начаться заново — принимаем.
     const int16_t d = (int16_t)(seq - ambiLastSeq);
     if (d <= 0) return;
   }

@@ -141,7 +141,7 @@ using namespace inak;
 #define LED_CMD_PORT 4211          // кеша -> плата-лент: команды LC
 #define LED_TELEM_PORT 4212        // плата-лент -> кеша: телеметрия LT
 #define LED_TIMEOUT_MS 3500        // нет LT дольше: плата-лент считается оффлайн
-#define AMBI_STALE_MS 1000         // нет кадров дольше: считаем захват зависшим
+#define AMBI_STALE_MS 1500         // нет кадров дольше: считаем захват зависшим
 #define AMBI_PREVIEW_MS 200        // не чаще 5 раз в секунду отдаём предпросмотр в webui
 
 Adafruit_ST7789 tft(&SPI, TFT_CS, TFT_DC, TFT_RST);
@@ -1810,6 +1810,16 @@ static inline uint8_t u8clamp(float v) {
   return (uint8_t)(v + 0.5f);
 }
 
+// Один шаг перехода. Шаг не меньше 1: иначе при малом dt/tau приращение
+// меньше 0.5 округлялось обратно к текущему значению, и лента застревала
+// на 1-2/255 (тусклый белый после desk) навсегда.
+static inline uint8_t fadeStep(uint8_t cur, float d, float a) {
+  float v = (float)cur + d * a;
+  if (d > 0 && v < (float)cur + 1.0f) v = (float)cur + 1.0f;
+  if (d < 0 && v > (float)cur - 1.0f) v = (float)cur - 1.0f;
+  return u8clamp(v);
+}
+
 // Сгладить линейные значения к последнему кадру. Вызывается на каждом рендере,
 // поэтому лента продолжает плавно гаснуть, даже если кадры перестали приходить.
 static void ambiStep(uint32_t now) {
@@ -1938,9 +1948,9 @@ static bool fadeStrip(Rgb* out, const Rgb* target, int n, bool& active, bool& va
       out[i] = target[i];
       continue;
     }
-    out[i].r = u8clamp((float)out[i].r + dr * a);
-    out[i].g = u8clamp((float)out[i].g + dg * a);
-    out[i].b = u8clamp((float)out[i].b + db * a);
+    out[i].r = fadeStep(out[i].r, dr, a);
+    out[i].g = fadeStep(out[i].g, dg, a);
+    out[i].b = fadeStep(out[i].b, db, a);
     moving = true;
   }
   if (!moving) active = false;

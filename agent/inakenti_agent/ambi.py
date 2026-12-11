@@ -43,6 +43,10 @@ class Ambi:
         # Куда слать IK: плата-лент, если известна, иначе кеша (одна плата).
         self.target = cfg.leds_ip or cfg.host
         self._target_from_cache = False
+        # Сквозной счётчик кадров: перезапуск задачи (смена настроек, ошибка
+        # захвата) не должен сбрасывать seq в 0 — иначе плата-лент считает
+        # новые кадры старыми и на 2 с гасит ленту.
+        self._seq = 0
 
     # ------------------------------------------------------------ управление
     async def apply(self, msg: dict):
@@ -178,7 +182,6 @@ class Ambi:
             await self._set_status(False, None, "capture_unavailable")
             return
 
-        seq = 0
         warned = False
         try:
             while True:
@@ -204,10 +207,10 @@ class Ambi:
                         cols = sample_zones(frame, zones, self.config["sample"],
                                             self.config["bottom_pct"])
                         try:
-                            sock.sendto(build_frame(seq, cols, []), addr)
+                            sock.sendto(build_frame(self._seq, cols, []), addr)
                         except (BlockingIOError, OSError):
                             pass
-                        seq = (seq + 1) & 0xFFFF
+                        self._seq = (self._seq + 1) & 0xFFFF
                         delay = target - (time.monotonic() - t0)
                         if delay > 0:
                             await asyncio.sleep(delay)
@@ -234,17 +237,17 @@ class Ambi:
         try:
             sock, addr = await self._udp_socket()
             await self._set_status(True, "fake", None)
-            seq, t0 = 0, time.monotonic()
+            t0 = time.monotonic()
             total = max(zones, 1)
             while True:
                 t = time.monotonic() - t0
                 cols = [tuple(int(255 * x) for x in colorsys.hsv_to_rgb((t * 0.15 + i / total) % 1, 1, 1))
                         for i in range(total)]
                 try:
-                    sock.sendto(build_frame(seq, cols, []), addr)
+                    sock.sendto(build_frame(self._seq, cols, []), addr)
                 except (BlockingIOError, OSError):
                     pass
-                seq = (seq + 1) & 0xFFFF
+                self._seq = (self._seq + 1) & 0xFFFF
                 await asyncio.sleep(1.0 / max(1, self.config["fps"]))
         finally:
             if sock:
