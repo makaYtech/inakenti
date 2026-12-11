@@ -51,7 +51,10 @@
 #define CPU_MHZ 160
 #endif
 #ifndef WIFI_TX_POWER
-#define WIFI_TX_POWER WIFI_POWER_15dBm
+// Плата-лент стоит рядом с лентой, поэтому лишняя мощность Wi-Fi ей не нужна.
+// 8.5 dBm заметно снижает пики тока и RF-помехи — проверяем, не они ли
+// причина точечного мерцания WS2812B. При проблемах со связью поднять до 11/15.
+#define WIFI_TX_POWER WIFI_POWER_8_5dBm
 #endif
 
 #define IK_PORT 4210
@@ -327,11 +330,6 @@ static void showStrip(Adafruit_NeoPixel& strip, int count, const Rgb* px, float 
     strip.setPixelColor(i, strip.Color((uint8_t)(px[i].r * k), (uint8_t)(px[i].g * k),
                                        (uint8_t)(px[i].b * k)));
   }
-  strip.show();
-  // Повторная передача того же кадра. На длинной линии (и особенно после
-  // пайки/перереза) одиночный битый бит оставляет один диод или хвост
-  // случайного цвета, а нулевой кадр — не гасит их. canShow() внутри show()
-  // сам выдерживает паузу-сброс >50 мкс, так что второй кадр безопасен.
   strip.show();
 }
 
@@ -747,7 +745,8 @@ static void setupWifi() {
   esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   WiFi.setTxPower(WIFI_TX_POWER);
-  Serial.printf("Wi-Fi: подключаюсь к %s\n", WIFI_SSID);
+  Serial.printf("Wi-Fi: подключаюсь к %s, TX %.1f dBm\n", WIFI_SSID,
+                (double)WIFI_TX_POWER / 4.0);
 }
 
 void setup() {

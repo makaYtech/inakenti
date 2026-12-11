@@ -1922,9 +1922,6 @@ static void showStrip(Adafruit_NeoPixel& strip, int count, const Rgb* px, float 
                                        (uint8_t)(px[i].b * k)));
   }
   strip.show();
-  // Второй кадр после паузы-сброса: чинит одиночный битый бит на длинной
-  // линии (иначе один диод/хвост залипает случайным цветом).
-  strip.show();
 }
 #endif
 
