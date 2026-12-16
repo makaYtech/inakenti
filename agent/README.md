@@ -24,19 +24,7 @@ python -m inakenti_agent probe
 
 Покажет найденные датчики CPU и GPU, метрики, что играет в Spotify и громкость. Это самый быстрый способ проверить на твоих реальных данных. Результат пришли мне.
 
-## 2. Прогон с эмулятором платы
-
-В одном терминале:
-```
-cd emulator && python emulator.py
-```
-В другом:
-```
-cd agent && python -m inakenti_agent run --device ws://127.0.0.1:8765 --no-idle --no-spotify -v
-```
-В терминале эмулятора вводи `n`, `p`, `space`, `+`, `-`: агент реально переключит трек и изменит громкость. Команда `back ambilight` запустит поток тестовых радужных кадров по UDP.
-
-## 3. С настоящей платой
+## 2. С настоящей платой
 
 ```
 python -m inakenti_agent run                       # ws://inakenti.local/ws
@@ -89,15 +77,6 @@ spawn-at-startup "sh" "-c" "cd ~/inakenti/agent && exec .venv/bin/python -m inak
 
 Без собранного helper'а агент молча откатится на `grim`.
 
-## Тесты
+## Что не проверено на железе
 
-```
-python tests/run_tests.py          # юнит-тесты и прогон против эмулятора
-python tests/run_tests.py --log    # то же, с логами агента и эмулятора
-```
-
-В тестах `playerctl`, `wpctl` и `pactl` подменены скриптами из `tests/fakebin`.
-
-## Чего тесты не проверяют
-
-Настоящие `playerctl`, Spotify API, PipeWire, `swayidle` и niri в тестах не участвуют. Поведение реального `playerctl --follow`, формата `{{mpris:length}}` и вывода `swayidle` я знаю по документации, на твоей машине это ещё не проверено.
+Настоящие `playerctl`, Spotify API, PipeWire, `swayidle` и niri в автотестах не участвовали. Поведение реального `playerctl --follow`, формата `{{mpris:length}}` и вывода `swayidle` на твоей машине ещё не проверено.

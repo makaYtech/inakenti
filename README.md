@@ -14,7 +14,6 @@ docs/protocol.md    протокол плата <-> агент <-> веб (гл�
 docs/pinout.md      распиновка ESP32-S3 (черновик)
 webui/              управление светом с ПК/телефона (статическая страница, WS-клиент)
 deploy/homelab/     nginx-конфиг и установка сайта inakenti.home.arpa
-emulator/           эмулятор платы на Python, работает без железа
 firmware/           PlatformIO-проект: env inakenti (кеша), inakenti-leds (ленты), inakenti-local (одна плата)
 legacy/             старый код (Искра + serial), см. ниже
 agent/              ПК-агент на Python (этап 2), см. agent/README.md
@@ -31,19 +30,6 @@ git mv app.py lcd.py sketch_may19a.ino start.sh config core controllers services
 ```
 
 `.env` и `.gitignore` оставь в корне.
-
-## Эмулятор
-
-```
-cd emulator
-python -m venv .venv && . .venv/bin/activate
-pip install -r requirements.txt
-python selftest.py          # 15 проверок протокола
-cd ../agent && python tests/run_tests.py   # тесты агента против эмулятора
-python emulator.py          # интерактивно; help покажет команды
-```
-
-Эмулятор слушает `ws://127.0.0.1:8765` и UDP `4210`. Команды с клавиатуры имитируют энкодер (`n`, `p`, `space`, `l`, `+`, `-`) и веб (`back rainbow 60`, `top desk`, `desk`, `status`). Для проверки сна: `python emulator.py --sleep-after 20`.
 
 ## Свет и webui
 
