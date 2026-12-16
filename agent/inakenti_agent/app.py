@@ -144,6 +144,8 @@ class Agent:
             await self.ambi.set_config(msg.get("config"))
         elif t == "ambi.test":
             await self.ambi.probe()
+        elif t == "metrics.config":
+            await self.on_metrics_config(msg)
         elif t == "leds":
             # Кеша нашла плату-лент: шлём IK напрямую, минуя её.
             await self.ambi.set_target(msg.get("ip"))
@@ -151,6 +153,15 @@ class Agent:
             await self.on_source(msg.get("player"))
         elif t == "error":
             log.warning("плата сообщает об ошибке: %s", msg)
+
+    async def on_metrics_config(self, msg: dict):
+        try:
+            ms = int(msg.get("interval_ms"))
+        except (TypeError, ValueError):
+            return
+        ms = max(500, min(10000, ms))
+        self.cfg.metrics_interval = ms / 1000.0
+        log.info("метрики: интервал %d мс", ms)
 
     async def on_input(self, action: str | None, delta):
         log.info("с платы: %s %s", action, "" if delta is None else delta)
@@ -182,7 +193,7 @@ class Agent:
         while True:
             m = {"t": "metrics", **self.sampler.sample()}
             await self.push("metrics", m)            # это же и «признак жизни» для платы
-            await asyncio.sleep(self.cfg.metrics_interval)
+            await asyncio.sleep(max(0.1, self.cfg.metrics_interval))
 
     async def supervise(self, name: str, fn):
         while True:

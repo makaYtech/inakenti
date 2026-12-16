@@ -29,16 +29,24 @@ struct Volume {
 };
 
 struct Metrics {
-  float cpu_pct = NAN, cpu_temp = NAN;
-  float gpu_pct = NAN, gpu_temp = NAN, gpu_w = NAN, gpu_vram = NAN;
-  float ram_pct = NAN, ram_used_mb = NAN, ram_total_mb = NAN;
+  float cpu_pct = NAN, cpu_temp = NAN, cpu_freq_mhz = NAN;
+  int cpu_cores = -1, cpu_turbo = -1, cpu_non_turbo = -1;
+  float gpu_pct = NAN, gpu_temp = NAN, gpu_w = NAN;
+  float gpu_vram_pct = NAN, gpu_vram_used_mb = NAN, gpu_vram_total_mb = NAN;
+  float ram_pct = NAN, ram_used_mb = NAN, ram_total_mb = NAN, ram_free_mb = NAN;
   float swap_pct = NAN, swap_used_mb = NAN, swap_total_mb = NAN, swap_in = NAN, swap_out = NAN;
-  float disk_pct = NAN;
-  float psi_mem = NAN, psi_io = NAN, psi_cpu = NAN;
+  float disk_pct = NAN, disk_used_gb = NAN, disk_total_gb = NAN;
+  float disk_read_mb_s = NAN, disk_write_mb_s = NAN, disk_busy_pct = NAN;
+  float zram_used_mb = NAN, zram_total_mb = NAN, zram_pct = NAN, zram_ratio = NAN;
+  char net_iface[16] = "";
+  bool net_up = false, net_valid = false;
+  int net_speed_mbps = -1;
+  float net_rx_bps = NAN, net_tx_bps = NAN;
+  uint64_t net_rx_total = 0, net_tx_total = 0, net_rx_session = 0, net_tx_session = 0;
   bool valid = false;
 };
 
-enum class Msg : uint8_t { Unknown, Hello, Track, Volume, Metrics, Idle, Bye, StateGet, LightsSet, SceneSet, ConfigSet, Sources, SourceSet, AmbiStatus, AmbiPreviewSet, Unsupported };
+enum class Msg : uint8_t { Unknown, Hello, Track, Volume, Metrics, Idle, Bye, StateGet, LightsSet, SceneSet, ConfigSet, Sources, SourceSet, AmbiStatus, AmbiPreviewSet, NetHistoryGet, Unsupported };
 
 // Копия строки UTF-8 с обрезкой по границе символа (не рубит русскую букву пополам)
 inline void copyStr(char* dst, size_t cap, const char* src) {
@@ -53,6 +61,15 @@ inline void copyStr(char* dst, size_t cap, const char* src) {
 }
 
 inline float num(JsonVariantConst v) { return v.is<float>() ? v.as<float>() : NAN; }
+
+inline int inum(JsonVariantConst v, int fallback = -1) {
+  return v.is<int>() ? v.as<int>() : fallback;
+}
+
+inline uint64_t unum(JsonVariantConst v) {
+  if (v.isNull()) return 0;
+  return v.as<uint64_t>();
+}
 
 inline Msg msgType(const char* t) {
   if (!t) return Msg::Unknown;
@@ -70,6 +87,7 @@ inline Msg msgType(const char* t) {
   if (!strcmp(t, "source.set")) return Msg::SourceSet;
   if (!strcmp(t, "ambi.status")) return Msg::AmbiStatus;
   if (!strcmp(t, "ambi.preview.set")) return Msg::AmbiPreviewSet;
+  if (!strcmp(t, "net.history.get")) return Msg::NetHistoryGet;
   if (!strncmp(t, "sim.", 4)) return Msg::Unsupported;
   return Msg::Unknown;
 }
@@ -95,24 +113,61 @@ inline void applyVolume(JsonVariantConst d, Volume& v) {
 }
 
 inline void applyMetrics(JsonVariantConst d, Metrics& m) {
-  m.cpu_pct = num(d["cpu"]["pct"]);
-  m.cpu_temp = num(d["cpu"]["temp"]);
-  m.gpu_pct = num(d["gpu"]["pct"]);
-  m.gpu_temp = num(d["gpu"]["temp"]);
-  m.gpu_w = num(d["gpu"]["power_w"]);
-  m.gpu_vram = num(d["gpu"]["vram_pct"]);
-  m.ram_pct = num(d["ram"]["pct"]);
-  m.ram_used_mb = num(d["ram"]["used_mb"]);
-  m.ram_total_mb = num(d["ram"]["total_mb"]);
-  m.swap_pct = num(d["swap"]["pct"]);
-  m.swap_used_mb = num(d["swap"]["used_mb"]);
-  m.swap_total_mb = num(d["swap"]["total_mb"]);
-  m.swap_in = num(d["swap"]["in_mb_s"]);
-  m.swap_out = num(d["swap"]["out_mb_s"]);
-  m.disk_pct = num(d["disk"]["pct"]);
-  m.psi_mem = num(d["psi"]["mem"]);
-  m.psi_io = num(d["psi"]["io"]);
-  m.psi_cpu = num(d["psi"]["cpu"]);
+  JsonVariantConst cpu = d["cpu"];
+  m.cpu_pct = num(cpu["pct"]);
+  m.cpu_temp = num(cpu["temp"]);
+  m.cpu_freq_mhz = num(cpu["freq_mhz"]);
+  m.cpu_cores = inum(cpu["cores"]);
+  m.cpu_turbo = inum(cpu["turbo_cores"]);
+  m.cpu_non_turbo = inum(cpu["non_turbo_cores"]);
+
+  JsonVariantConst gpu = d["gpu"];
+  m.gpu_pct = num(gpu["pct"]);
+  m.gpu_temp = num(gpu["temp"]);
+  m.gpu_w = num(gpu["power_w"]);
+  m.gpu_vram_pct = num(gpu["vram_pct"]);
+  m.gpu_vram_used_mb = num(gpu["vram_used_mb"]);
+  m.gpu_vram_total_mb = num(gpu["vram_total_mb"]);
+
+  JsonVariantConst ram = d["ram"];
+  m.ram_pct = num(ram["pct"]);
+  m.ram_used_mb = num(ram["used_mb"]);
+  m.ram_total_mb = num(ram["total_mb"]);
+  m.ram_free_mb = num(ram["free_mb"]);
+
+  JsonVariantConst swap = d["swap"];
+  m.swap_pct = num(swap["pct"]);
+  m.swap_used_mb = num(swap["used_mb"]);
+  m.swap_total_mb = num(swap["total_mb"]);
+  m.swap_in = num(swap["in_mb_s"]);
+  m.swap_out = num(swap["out_mb_s"]);
+
+  JsonVariantConst disk = d["disk"];
+  m.disk_pct = num(disk["pct"]);
+  m.disk_used_gb = num(disk["used_gb"]);
+  m.disk_total_gb = num(disk["total_gb"]);
+  m.disk_read_mb_s = num(disk["read_mb_s"]);
+  m.disk_write_mb_s = num(disk["write_mb_s"]);
+  m.disk_busy_pct = num(disk["busy_pct"]);
+
+  JsonVariantConst zram = d["zram"];
+  m.zram_used_mb = num(zram["used_mb"]);
+  m.zram_total_mb = num(zram["total_mb"]);
+  m.zram_pct = num(zram["pct"]);
+  m.zram_ratio = num(zram["compr_ratio"]);
+
+  JsonVariantConst net = d["net"];
+  m.net_valid = !net.isNull();
+  m.net_up = net["up"] | false;
+  m.net_speed_mbps = inum(net["speed_mbps"]);
+  m.net_rx_bps = num(net["rx_bps"]);
+  m.net_tx_bps = num(net["tx_bps"]);
+  m.net_rx_total = unum(net["rx_total"]);
+  m.net_tx_total = unum(net["tx_total"]);
+  m.net_rx_session = unum(net["rx_session"]);
+  m.net_tx_session = unum(net["tx_session"]);
+  copyStr(m.net_iface, sizeof m.net_iface, net["iface"] | "");
+
   m.valid = true;
 }
 

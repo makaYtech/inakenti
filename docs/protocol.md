@@ -24,7 +24,7 @@
 `role`: `agent` (ПК-агент) или `web` (интерфейс). Ответ:
 
 ```json
-{"t":"hello","role":"device","proto":1,"fw":"0.11.0"}
+{"t":"hello","role":"device","proto":1,"fw":"0.12.0"}
 ```
 
 Сразу после `hello` плата присылает полный `state` (веб-клиенту ещё и `sources`). Любое сообщение от `agent` считается признаком жизни ПК. Тишина дольше 5 секунд означает «ПК оффлайн».
@@ -35,7 +35,7 @@
 |---|---|---|
 | `track` | `artist`, `title`, `album`, `len_ms`, `pos_ms`, `status` (`playing`/`paused`/`stopped`), `liked` (`true`/`false`/`null`), `art_url` (необяз.) | смена трека, паузы, перемотки; позицию плата интерполирует сама |
 | `volume` | `pct` (0..100), `muted` | смена громкости |
-| `metrics` | см. ниже | раз в секунду (пока PSI и старые поля) |
+| `metrics` | см. [`metrics.md`](metrics.md) | с интервалом `metrics.config.interval_ms` |
 | `idle` | `idle` (bool) | niri сообщил об idle/возвращении |
 | `sources` | `active`, `list[{id,label}]` | список MPRIS-плееров; при подключении и изменении |
 | `ambi.status` | `ok`, `backend`, `error` | удался ли захват экрана |
@@ -43,19 +43,7 @@
 
 Строки в UTF-8. Перевод в шрифты экрана делает плата.
 
-Текущий `metrics`:
-
-```json
-{"t":"metrics",
- "cpu":{"pct":12.0,"temp":41.0},
- "gpu":{"pct":3.0,"temp":38.0,"power_w":12.5,"vram_pct":9.0},
- "ram":{"pct":63.0,"used_mb":9800,"total_mb":15600},
- "swap":{"pct":41.0,"used_mb":3300,"total_mb":8000,"in_mb_s":0.0,"out_mb_s":0.0},
- "disk":{"pct":87.0,"path":"/"},
- "psi":{"mem":0.0,"io":0.0,"cpu":0.0}}
-```
-
-Новые поля метрик (CPU turbo/частоты, RAM free, GPU VRAM, disk R/W, zram, net) — в [`metrics.md`](metrics.md), будут добавлены на этапе метрик.
+Формат `metrics`: расширенные поля CPU (ядра, турбо, частота), RAM free, GPU VRAM, диск (занятость, R/W, busy), zram, сеть — см. [`metrics.md`](metrics.md). PSI не отправляется. Плата ретранслирует `metrics` web-клиентам как есть.
 
 ## Плата → агент
 
@@ -80,6 +68,7 @@
 | `ambi.preview.set` | `on` (bool) |
 | `ambi.test` | — |
 | `state.get` | — |
+| `net.history.get` | — | история сети (120 точек из RAM кеши) |
 
 Ленты: `back` — GPIO47, 49 диодов, задняя; `top` — GPIO21, 43 диода, верхняя.
 Режимы: `off`, `color`, `rainbow`, `chase`, `breathe`, `desk`, `ambilight`.
@@ -110,11 +99,11 @@
 | `transition_ms` | int 0..3000 | кеша + плата-лент | плавность включения/выключения (по умолч. 300) |
 | `ambi.config` | object | кеша + плата-лент | настройки ambilight; см. [`ambilight.md`](ambilight.md) |
 | `enc.config` | object | кеша | привязки и тайминги энкодера; см. [`encoder.md`](encoder.md) |
-| `metrics.config` | object | кеша | план: настройки метрик; см. [`metrics.md`](metrics.md) |
-| `comp.encoder` / `comp.display` / `comp.light_back` / `comp.light_top` | bool | кеша | план: ручные флаги компонентов |
+| `metrics.config` | object | кеша | настройки метрик; см. [`metrics.md`](metrics.md) |
+| `comp.encoder` / `comp.display` / `comp.light_back` / `comp.light_top` | bool | кеша | ручные флаги компонентов |
 | `back.offset`, `back.left_len`, `back.right_len`, `back.gap`, `back.reverse` | int/bool | — | deprecated, читаются для совместимости, не используются |
 
-Ключи, которые кеша применяет через плату-лент (`transition_ms`, `ambi.config`), при изменении пересылаются `LC`-кадром. Ошибки: `invalid_config`, `unknown_key`, `too_large` (JSON > 2 КБ). При ошибке состояние не меняется. Сейчас прошивка применяет `sleep_after_s`, `lcd_brightness`, `transition_ms`, `enc.config`, `ambi.config`; `metrics.config` и `comp.*` ещё не реализованы.
+Ключи, которые кеша применяет через плату-лент (`transition_ms`, `ambi.config`), при изменении пересылаются `LC`-кадром. Ошибки приходят в `error.msg`: `invalid_config: ...`, `unknown_key: ...`, `too_large` (JSON > 2 КБ). При ошибке состояние не меняется. Прошивка применяет `sleep_after_s`, `lcd_brightness`, `transition_ms`, `enc.config`, `ambi.config`, `metrics.config` и `comp.*`.
 
 ## Плата → все
 
@@ -136,7 +125,7 @@
   "sleeping": false,
   "lcd_on": true,
   "source": "spotify",
-  "fw": "0.11.0",
+  "fw": "0.12.0",
   "scene": "normal",
   "config": {
     "sleep_after_s": 600,
@@ -172,6 +161,7 @@
 - `leds` — телеметрия платы-лент (`LT`). В `inakenti-local` поля IP/seq/age пустые. `online:false` — нет `LT` дольше 3.5 с; webui и экран показывают «ленты: нет связи».
 - `ambi` в `state`: `enabled` — задняя в режиме `ambilight`; `active` — захват нужен сейчас; `capture` — агент подтвердил захват; `stale` — кадров нет дольше 1 с; `backend` — `screencap`/`grim`/`fake`/`null`; `error` — код вида `capture_unavailable`.
 - В старом `state` также были `track`, `volume`, `metrics`; сейчас они идут отдельными сообщениями (агент ретранслируется web-клиентам как есть).
+- `config.metrics`, `components`, `board` — см. [`metrics.md`](metrics.md); `net.history` приходит в ответ на `net.history.get`.
 
 ### `leds` — адрес платы-лент (кеша → агент)
 

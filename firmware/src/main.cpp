@@ -25,6 +25,8 @@
 #include <WiFiUdp.h>
 #include <ESP32Encoder.h>
 #include "esp_wifi.h"
+#include <esp_system.h>
+#include <stdarg.h>
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -37,7 +39,7 @@
 
 using namespace inak;
 
-#define FW_VERSION "0.11.0"
+#define FW_VERSION "0.12.0"
 #define PROTO_VERSION 1
 #define PC_TIMEOUT_MS 5000
 
@@ -146,7 +148,7 @@ using namespace inak;
 
 Adafruit_ST7789 tft(&SPI, TFT_CS, TFT_DC, TFT_RST);
 constexpr int SCR_W = 320, SCR_H = 240;
-constexpr int SCRATCH_H = 28;     // выше самого высокого блока (заголовок, 26)
+constexpr int SCRATCH_H = 48;     // выше самого высокого блока (крупный заголовок трека, 40)
 GFXcanvas16 scratch(SCR_W, SCRATCH_H);  // один буфер на любой текстовый блок, 17 КБ
 U8G2_FOR_ADAFRUIT_GFX u8g2;
 WebSocketsServer ws(80);
@@ -214,6 +216,10 @@ Role roles[WEBSOCKETS_SERVER_CLIENT_MAX];
 Track track;
 Volume volume;
 Metrics metrics;
+constexpr int NET_HIST_LEN = 120;
+float netHistRx[NET_HIST_LEN], netHistTx[NET_HIST_LEN];
+int netHistCount = 0, netHistNext = 0;
+char netHistIface[16] = "";
 bool pcOnline = false, pcIdle = false, everOnline = false;
 uint32_t lastAgentMs = 0;
 bool servicesUp = false;
@@ -362,6 +368,8 @@ bool menuOpen = false;
 MenuPage menuPage = MenuPage::Main;
 int menuSel = 0;
 int menuTop = 0;
+int menuScroll = 0;
+bool netFixedScale = false;
 
 // ---------------------------------------------------------------- энкодер: настройки
 // Действия для привязки к жестам. Порядок совпадает с webui.
@@ -388,6 +396,28 @@ struct EncCfg {
   bool invertRotation = false;
 };
 EncCfg encCfg;
+
+// ---------------------------------------------------------------- метрики: настройки и история
+enum MetricId : uint8_t { M_CPU = 0, M_RAM, M_GPU, M_SWAP, M_DISK, M_ZRAM, M_COUNT };
+
+struct MetricsCfg {
+  uint16_t intervalMs = 1000;
+  uint8_t order[M_COUNT] = {M_CPU, M_RAM, M_GPU, M_SWAP, M_DISK, M_ZRAM};
+  uint8_t orderCount = M_COUNT;
+  uint8_t enabledMask = (1u << M_COUNT) - 1;
+  uint8_t mainIds[3] = {M_CPU, M_GPU, M_RAM};
+  uint8_t mainCount = 3;
+  char unitTemp[8] = "C";
+  char unitMem[8] = "auto";
+  char unitNet[8] = "auto";
+  char unitFreq[8] = "auto";
+  uint32_t colors[M_COUNT] = {0xa9b665, 0x7daea3, 0xd3869b, 0xe78a4e, 0x89b482, 0xd8a657};
+  uint8_t warn = 60, crit = 85;
+  uint32_t netRxColor = 0x89b482, netTxColor = 0x7daea3;
+  char netScale[8] = "auto";
+};
+MetricsCfg metricsCfg;
+bool compEncoder = true, compDisplay = true, compLightBack = true, compLightTop = true;
 
 // ---------------------------------------------------------------- рисование
 static void pushScratch(int x, int y, int w, int h) {
@@ -465,14 +495,6 @@ static void drawBar(int x, int y, int w, int h, int fillPx, uint16_t c1, uint16_
   pushScratch(x, y - pad, w, bh);
 }
 
-static void drawHeart(int x, int y, bool on) {
-  tft.fillRect(x, y, 16, 15, P_PANEL);
-  if (!on) return;
-  tft.fillCircle(x + 4, y + 4, 4, P_RED);
-  tft.fillCircle(x + 11, y + 4, 4, P_RED);
-  tft.fillTriangle(x, y + 6, x + 15, y + 6, x + 7, y + 14, P_RED);
-}
-
 // Бегущая строка: короткий текст стоит, длинный едет с паузой в начале.
 // Ширина текста кешируется (tw), чтобы не считать её на каждом тике.
 struct Marquee {
@@ -529,29 +551,323 @@ static void refreshPanel() {
 }
 
 // ---------------------------------------------------------------- раскладка 320x240
-// Шапка 0..21 + градиентная линия 22..23. Карточка плеера и карточка метрик со скруглением.
-constexpr int X0 = 14;                 // левый отступ контента внутри карточек
-constexpr int CARD_X = 4, CARD_W = 312, CARD_R = 8;
-constexpr int CARD1_Y = 27, CARD1_H = 95;
-constexpr int CARD2_Y = 126, CARD2_H = 111;
-constexpr int Y_STATUS = 0, Y_TITLE = 30, Y_ARTIST = 56, Y_PROG = 80, Y_VOL = 100, Y_MET = 130, ROW_H = 17;
+// Шапка 0..25 + градиент 26..27, одна большая карточка плеера 32..236.
+// Свет и метрики на главный экран не выводятся — для них слишком мало места.
+constexpr int HEADER_H = 26;
+constexpr int GRAD_Y = 26;
+constexpr int X0 = 16, CW = 288;
+constexpr int CARD_X = 4, CARD_Y = 32, CARD_W = 312, CARD_H = 204, CARD_R = 10;
+constexpr int Y_STATUS = 1;
+constexpr int Y_TITLE = 38, H_TITLE = 40;
+constexpr int Y_ARTIST = 80, H_ARTIST = 32;
+constexpr int Y_PROG = 118, H_PROG = 26;
+constexpr int Y_VOL = 150, H_VOL = 26;
+constexpr int Y_SRC = 194, H_SRC = 28;
 
-static const uint16_t LABEL_COL[6] = {T_BLUE, T_PURPLE, T_GREEN, T_ORANGE, T_AQUA, T_YELLOW};
+static bool promptActive(uint32_t now);
+static LightCfg effectiveCfg(bool top);
 
-// Подписи и линия под шапкой: перерисовываются при старте и по кругу для самолечения
+static uint16_t color565(uint32_t c) {
+  return rgb565((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF);
+}
+
+static const char* metricName(uint8_t id) {
+  switch (id) {
+    case M_CPU: return "CPU";
+    case M_RAM: return "RAM";
+    case M_GPU: return "GPU";
+    case M_SWAP: return "SWAP";
+    case M_DISK: return "DISK";
+    case M_ZRAM: return "ZRAM";
+    default: return "--";
+  }
+}
+
+static const char* metricKey(uint8_t id) {
+  switch (id) {
+    case M_CPU: return "cpu";
+    case M_RAM: return "ram";
+    case M_GPU: return "gpu";
+    case M_SWAP: return "swap";
+    case M_DISK: return "disk";
+    case M_ZRAM: return "zram";
+    default: return "";
+  }
+}
+
+static int parseMetricKey(const char* s) {
+  if (!s) return -1;
+  for (uint8_t i = 0; i < M_COUNT; i++)
+    if (!strcmp(s, metricKey(i))) return i;
+  return -1;
+}
+
+static uint16_t metricColor(uint8_t id) {
+  return id < M_COUNT ? color565(metricsCfg.colors[id]) : P_DIM;
+}
+
+static float metricPct(uint8_t id) {
+  switch (id) {
+    case M_CPU: return metrics.cpu_pct;
+    case M_RAM: return metrics.ram_pct;
+    case M_GPU: return metrics.gpu_pct;
+    case M_SWAP: return metrics.swap_pct;
+    case M_DISK: return metrics.disk_pct;
+    case M_ZRAM: return metrics.zram_pct;
+    default: return NAN;
+  }
+}
+
+static uint16_t metricThresholdColor(uint8_t id, float pct) {
+  if (isnan(pct) || !pcOnline) return P_DIM;
+  if (pct >= (float)metricsCfg.crit) return P_RED;
+  if (pct >= (float)metricsCfg.warn) return P_YELLOW;
+  return metricColor(id);
+}
+
+static float tempScale(float c) {
+  if (!strcmp(metricsCfg.unitTemp, "F")) return isnan(c) ? c : c * 9.0f / 5.0f + 32.0f;
+  return c;
+}
+
+static char tempUnitSuffix() {
+  return !strcmp(metricsCfg.unitTemp, "F") ? 'F' : 'C';
+}
+
+static void fmtTemp(char* out, size_t cap, float c, bool oneDecimal = false) {
+  if (isnan(c)) { snprintf(out, cap, "--"); return; }
+  const float v = tempScale(c);
+  if (oneDecimal) snprintf(out, cap, "%.1f%c", v, tempUnitSuffix());
+  else snprintf(out, cap, "%.0f%c", v, tempUnitSuffix());
+}
+
+static void fmtMem(char* out, size_t cap, float mb) {
+  if (isnan(mb)) { snprintf(out, cap, "--"); return; }
+  if (!strcmp(metricsCfg.unitMem, "GB")) snprintf(out, cap, "%.1f ГБ", mb / 1024.0f);
+  else if (!strcmp(metricsCfg.unitMem, "MB")) snprintf(out, cap, "%.0f МБ", mb);
+  else if (mb >= 1024.0f) snprintf(out, cap, "%.1f ГБ", mb / 1024.0f);
+  else snprintf(out, cap, "%.0f МБ", mb);
+}
+
+static void fmtRate(char* out, size_t cap, float bps) {
+  if (isnan(bps) || bps < 0) { snprintf(out, cap, "--"); return; }
+  if (!strcmp(metricsCfg.unitNet, "B/s")) snprintf(out, cap, "%.0f Б/с", bps);
+  else if (!strcmp(metricsCfg.unitNet, "KB/s")) snprintf(out, cap, "%.1f КБ/с", bps / 1024.0f);
+  else if (!strcmp(metricsCfg.unitNet, "MB/s")) snprintf(out, cap, "%.2f МБ/с", bps / 1048576.0f);
+  else if (!strcmp(metricsCfg.unitNet, "Mbit/s")) snprintf(out, cap, "%.2f Мбит/с", bps * 8.0f / 1000000.0f);
+  else if (bps < 1024.0f) snprintf(out, cap, "%.0f Б/с", bps);
+  else if (bps < 1048576.0f) snprintf(out, cap, "%.1f КБ/с", bps / 1024.0f);
+  else if (bps < 1073741824.0f) snprintf(out, cap, "%.1f МБ/с", bps / 1048576.0f);
+  else snprintf(out, cap, "%.2f ГБ/с", bps / 1073741824.0f);
+}
+
+static void fmtBytes(char* out, size_t cap, uint64_t bytes) {
+  double v = (double)bytes;
+  if (v < 1024.0) snprintf(out, cap, "%.0f Б", v);
+  else if (v < 1048576.0) snprintf(out, cap, "%.0f КБ", v / 1024.0);
+  else if (v < 1073741824.0) snprintf(out, cap, "%.1f МБ", v / 1048576.0);
+  else if (v < 1099511627776.0) snprintf(out, cap, "%.1f ГБ", v / 1073741824.0);
+  else snprintf(out, cap, "%.2f ТБ", v / 1099511627776.0);
+}
+
+static void fmtFreq(char* out, size_t cap, float mhz) {
+  if (isnan(mhz) || mhz <= 0) { snprintf(out, cap, "--"); return; }
+  if (!strcmp(metricsCfg.unitFreq, "MHz")) snprintf(out, cap, "%.0f МГц", mhz);
+  else if (!strcmp(metricsCfg.unitFreq, "GHz")) snprintf(out, cap, "%.2f ГГц", mhz / 1000.0f);
+  else if (mhz >= 1000.0f) snprintf(out, cap, "%.1f ГГц", mhz / 1000.0f);
+  else snprintf(out, cap, "%.0f МГц", mhz);
+}
+
+static void fmtUptime(char* out, size_t cap, uint32_t secs) {
+  const uint32_t d = secs / 86400;
+  const uint32_t h = (secs / 3600) % 24;
+  const uint32_t m = (secs / 60) % 60;
+  const uint32_t s = secs % 60;
+  if (d) snprintf(out, cap, "%ud %uh %um", (unsigned)d, (unsigned)h, (unsigned)m);
+  else if (h) snprintf(out, cap, "%uh %um", (unsigned)h, (unsigned)m);
+  else if (m) snprintf(out, cap, "%um %us", (unsigned)m, (unsigned)s);
+  else snprintf(out, cap, "%us", (unsigned)s);
+}
+
+static float boardTempC() {
+  float t = temperatureRead();
+  if (isnan(t) || t < -40.0f || t > 125.0f) return NAN;
+  return t;
+}
+
+static const char* resetReasonName() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON: return "power_on";
+    case ESP_RST_EXT: return "external";
+    case ESP_RST_SW: return "software";
+    case ESP_RST_PANIC: return "panic";
+    case ESP_RST_INT_WDT: return "int_wdt";
+    case ESP_RST_TASK_WDT: return "task_wdt";
+    case ESP_RST_WDT: return "watchdog";
+    case ESP_RST_DEEPSLEEP: return "deepsleep";
+    case ESP_RST_BROWNOUT: return "brownout";
+    case ESP_RST_SDIO: return "sdio";
+    default: return "unknown";
+  }
+}
+
+static int metricsEnabledCount() {
+  int n = 0;
+  for (int i = 0; i < metricsCfg.orderCount; i++) {
+    const uint8_t id = metricsCfg.order[i];
+    if (id < M_COUNT && (metricsCfg.enabledMask & (1u << id))) n++;
+  }
+  return n;
+}
+
+static int metricIdAtEnabled(int pos) {
+  int n = 0;
+  for (int i = 0; i < metricsCfg.orderCount; i++) {
+    const uint8_t id = metricsCfg.order[i];
+    if (id >= M_COUNT || !(metricsCfg.enabledMask & (1u << id))) continue;
+    if (n == pos) return id;
+    n++;
+  }
+  return -1;
+}
+
+static void metricMainText(uint8_t id, char* out, size_t cap) {
+  const Metrics& m = metrics;
+  char a[20], b[20];
+  switch (id) {
+    case M_CPU: {
+      if (isnan(m.cpu_pct) && isnan(m.cpu_temp)) { snprintf(out, cap, "--"); return; }
+      int n = 0;
+      if (!isnan(m.cpu_pct)) n += snprintf(out + n, cap - n, "%.0f%%", m.cpu_pct);
+      if (!isnan(m.cpu_temp)) {
+        fmtTemp(a, sizeof a, m.cpu_temp);
+        snprintf(out + n, cap - n, "%s%s", n ? "  " : "", a);
+      }
+      return;
+    }
+    case M_RAM:
+      if (isnan(m.ram_pct)) { snprintf(out, cap, "--"); return; }
+      fmtMem(a, sizeof a, m.ram_used_mb);
+      fmtMem(b, sizeof b, m.ram_total_mb);
+      snprintf(out, cap, "%.0f%%  %s / %s", m.ram_pct, a, b);
+      return;
+    case M_GPU: {
+      if (isnan(m.gpu_pct) && isnan(m.gpu_temp) && isnan(m.gpu_w)) { snprintf(out, cap, "--"); return; }
+      int n = 0;
+      if (!isnan(m.gpu_pct)) n += snprintf(out + n, cap - n, "%.0f%%", m.gpu_pct);
+      if (!isnan(m.gpu_temp)) {
+        fmtTemp(a, sizeof a, m.gpu_temp);
+        n += snprintf(out + n, cap - n, "%s%s", n ? "  " : "", a);
+      }
+      if (!isnan(m.gpu_w)) snprintf(out + n, cap - n, "  %.0fW", m.gpu_w);
+      return;
+    }
+    case M_SWAP:
+      if (isnan(m.swap_pct)) { snprintf(out, cap, "--"); return; }
+      fmtMem(a, sizeof a, m.swap_used_mb);
+      fmtMem(b, sizeof b, m.swap_total_mb);
+      snprintf(out, cap, "%.0f%%  %s / %s", m.swap_pct, a, b);
+      return;
+    case M_DISK:
+      if (isnan(m.disk_pct)) { snprintf(out, cap, "--"); return; }
+      if (!isnan(m.disk_used_gb) && !isnan(m.disk_total_gb))
+        snprintf(out, cap, "%.0f%%  %.0f / %.0f ГБ", m.disk_pct, m.disk_used_gb, m.disk_total_gb);
+      else snprintf(out, cap, "%.0f%%", m.disk_pct);
+      return;
+    case M_ZRAM:
+      if (isnan(m.zram_pct)) { snprintf(out, cap, "--"); return; }
+      if (!isnan(m.zram_used_mb) && !isnan(m.zram_total_mb)) {
+        fmtMem(a, sizeof a, m.zram_used_mb);
+        fmtMem(b, sizeof b, m.zram_total_mb);
+        snprintf(out, cap, "%.0f%%  %s / %s", m.zram_pct, a, b);
+      } else snprintf(out, cap, "%.0f%%", m.zram_pct);
+      return;
+    default:
+      snprintf(out, cap, "--");
+  }
+}
+
+static void metricDetailText(uint8_t id, char* out, size_t cap) {
+  const Metrics& m = metrics;
+  char a[24], b[24];
+  switch (id) {
+    case M_CPU: {
+      char tmp[96] = "";
+      size_t n = 0;
+      if (m.cpu_turbo >= 0 && m.cpu_cores > 0)
+        n += snprintf(tmp + n, sizeof tmp - n, "турбо %d/%d", m.cpu_turbo, m.cpu_cores);
+      else if (m.cpu_cores > 0)
+        n += snprintf(tmp + n, sizeof tmp - n, "ядер %d", m.cpu_cores);
+      if (!isnan(m.cpu_freq_mhz)) {
+        fmtFreq(a, sizeof a, m.cpu_freq_mhz);
+        n += snprintf(tmp + n, sizeof tmp - n, "%s%s", n ? " · " : "", a);
+      }
+      if (!isnan(m.ram_free_mb)) {
+        fmtMem(a, sizeof a, m.ram_free_mb);
+        n += snprintf(tmp + n, sizeof tmp - n, "%sсвоб. RAM %s", n ? " · " : "", a);
+      }
+      snprintf(out, cap, "%s", n ? tmp : "--");
+      return;
+    }
+    case M_RAM:
+      if (isnan(m.ram_free_mb) && isnan(m.ram_used_mb)) { snprintf(out, cap, "--"); return; }
+      fmtMem(a, sizeof a, m.ram_free_mb);
+      fmtMem(b, sizeof b, m.ram_total_mb);
+      snprintf(out, cap, "свободно %s из %s", a, b);
+      return;
+    case M_GPU:
+      if (isnan(m.gpu_vram_used_mb) && isnan(m.gpu_vram_total_mb) && isnan(m.gpu_vram_pct)) {
+        snprintf(out, cap, "--");
+        return;
+      }
+      if (!isnan(m.gpu_vram_used_mb) && !isnan(m.gpu_vram_total_mb)) {
+        fmtMem(a, sizeof a, m.gpu_vram_used_mb);
+        fmtMem(b, sizeof b, m.gpu_vram_total_mb);
+        if (!isnan(m.gpu_vram_pct)) snprintf(out, cap, "VRAM %s / %s (%.0f%%)", a, b, m.gpu_vram_pct);
+        else snprintf(out, cap, "VRAM %s / %s", a, b);
+      } else snprintf(out, cap, "VRAM --");
+      return;
+    case M_SWAP:
+      if (isnan(m.swap_in) && isnan(m.swap_out)) { snprintf(out, cap, "--"); return; }
+      snprintf(out, cap, "I/O: in %.1f out %.1f МБ/с",
+               isnan(m.swap_in) ? 0.0f : m.swap_in, isnan(m.swap_out) ? 0.0f : m.swap_out);
+      return;
+    case M_DISK: {
+      char tmp[96] = "";
+      size_t n = 0;
+      bool hasIo = false;
+      if (!isnan(m.disk_read_mb_s)) { n += snprintf(tmp + n, sizeof tmp - n, "чт %.1f", m.disk_read_mb_s); hasIo = true; }
+      if (!isnan(m.disk_write_mb_s)) {
+        n += snprintf(tmp + n, sizeof tmp - n, "%sзап %.1f", n ? " · " : "", m.disk_write_mb_s);
+        hasIo = true;
+      }
+      if (!isnan(m.disk_busy_pct)) n += snprintf(tmp + n, sizeof tmp - n, "%sзанят %.0f%%", n ? " · " : "", m.disk_busy_pct);
+      if (n) snprintf(out, cap, "%s%s", tmp, hasIo ? " МБ/с" : "");
+      else snprintf(out, cap, "--");
+      return;
+    }
+    case M_ZRAM:
+      if (isnan(m.zram_ratio) && isnan(m.zram_used_mb)) { snprintf(out, cap, "--"); return; }
+      if (!isnan(m.zram_ratio)) snprintf(out, cap, "сжатие %.1fx", m.zram_ratio);
+      else snprintf(out, cap, "--");
+      return;
+    default:
+      snprintf(out, cap, "--");
+  }
+}
+
+
+// Подписи и линия под шапкой: перерисовываются при старте и для самолечения
 static void drawLabels() {
-  for (int x = 0; x < SCR_W; x++) tft.drawFastVLine(x, 22, 2, mix(P_YELLOW, P_ORANGE, x * 255 / (SCR_W - 1)));
-  const char* labels[] = {"CPU", "GPU", "RAM", "SWAP", "DISK", "PSI"};
-  for (int i = 0; i < 6; i++)
-    drawText(X0, Y_MET + i * ROW_H, 40, ROW_H, labels[i], u8g2_font_6x13B_t_cyrillic, LABEL_COL[i], P_PANEL);
-  drawText(X0, Y_VOL, 34, 16, "VOL", u8g2_font_6x13B_t_cyrillic, T_PURPLE, P_PANEL);
+  for (int x = 0; x < SCR_W; x++)
+    tft.drawFastVLine(x, GRAD_Y, 2, mix(P_YELLOW, P_ORANGE, x * 255 / (SCR_W - 1)));
+  drawText(X0, Y_VOL, 40, H_VOL, "VOL", u8g2_font_9x15_t_cyrillic, T_PURPLE, P_PANEL);
 }
 
 static void drawStatic() {
   tft.fillScreen(P_BG);
-  tft.fillRect(0, 0, SCR_W, 22, P_PANEL);
-  tft.fillRoundRect(CARD_X, CARD1_Y, CARD_W, CARD1_H, CARD_R, P_PANEL);
-  tft.fillRoundRect(CARD_X, CARD2_Y, CARD_W, CARD2_H, CARD_R, P_PANEL);
+  tft.fillRect(0, 0, SCR_W, HEADER_H, P_PANEL);
+  tft.fillRoundRect(CARD_X, CARD_Y, CARD_W, CARD_H, CARD_R, P_PANEL);
   drawLabels();
 }
 
@@ -560,11 +876,13 @@ static void drawStatus(uint32_t now) {
   static uint16_t cPcColor = 0;
   bool f = healStatus;
   healStatus = false;
-  if (changed(cName, sizeof cName, "inakenti") | f) drawText(10, Y_STATUS, 90, 20, "inakenti", u8g2_font_7x13_t_cyrillic, T_BLUE, P_PANEL);
+  if (changed(cName, sizeof cName, "inakenti") | f)
+    drawText(10, Y_STATUS, 88, 24, "inakenti", u8g2_font_9x15_t_cyrillic, T_BLUE, P_PANEL);
 
   char ip[24] = "";
   if (WiFi.status() == WL_CONNECTED) snprintf(ip, sizeof ip, "%s", WiFi.localIP().toString().c_str());
-  if (changed(cIp, sizeof cIp, ip) | f) drawText(104, Y_STATUS, 100, 20, ip, u8g2_font_6x13_t_cyrillic, P_DIM, P_PANEL, 2);
+  if (changed(cIp, sizeof cIp, ip) | f)
+    drawText(100, Y_STATUS, 102, 24, ip, u8g2_font_6x13_t_cyrillic, P_DIM, P_PANEL, 2);
 
   char pc[40];
   uint16_t col;
@@ -583,15 +901,55 @@ static void drawStatus(uint32_t now) {
   }
   if (changed(cPc, sizeof cPc, pc) | (col != cPcColor) | f) {
     cPcColor = col;
-    drawText(210, Y_STATUS, 104, 20, pc, u8g2_font_6x13_t_cyrillic, col, P_PANEL, 1);
+    drawText(204, Y_STATUS, 110, 24, pc, u8g2_font_6x13_t_cyrillic, col, P_PANEL, 1);
   }
+}
+
+static void drawHeart(int x, int y, bool on) {
+  tft.fillRect(x, y, 22, 20, P_PANEL);
+  if (!on) return;
+  tft.fillCircle(x + 5, y + 5, 5, P_RED);
+  tft.fillCircle(x + 15, y + 5, 5, P_RED);
+  tft.fillTriangle(x + 1, y + 8, x + 21, y + 8, x + 11, y + 19, P_RED);
+}
+
+static void drawSourceLine(uint32_t now, bool dim, bool force) {
+  static bool lastPrompt = false;
+  static int8_t lastDim = -1;
+  static char cLine[128];
+  const bool prompt = promptActive(now);
+  if (force || prompt != lastPrompt || (int8_t)dim != lastDim) {
+    cLine[0] = 0;
+    lastPrompt = prompt;
+    lastDim = (int8_t)dim;
+  }
+  char line[128];
+  uint16_t col;
+  const uint8_t* font;
+  if (prompt) {
+    snprintf(line, sizeof line, "Вернуть верхнюю ленту? — нажми");
+    col = T_ORANGE;
+    font = u8g2_font_8x13_t_cyrillic;
+  } else {
+    const char* src = sourceId;
+    for (int i = 0; i < sourceCount; i++)
+      if (!strcmp(sources[i].id, sourceId)) { src = sources[i].label; break; }
+    if (*src) snprintf(line, sizeof line, "Источник: %s", src);
+    else snprintf(line, sizeof line, "Источник: --");
+    col = dim ? P_DIM : T_BLUE;
+    font = u8g2_font_10x20_t_cyrillic;
+  }
+  if (force || changed(cLine, sizeof cLine, line))
+    drawText(X0, Y_SRC, CW, H_SRC, line, font, col, P_PANEL);
 }
 
 static void drawPlayer(uint32_t now) {
   bool f = healPlayer;
   healPlayer = false;
+  bool sf = healMetrics || f;
+  healMetrics = false;
   if (f) mqTitle.dirty = mqArtist.dirty = true;
-  // заголовок и исполнитель
+  // заголовок и исполнитель — крупно
   if (track.valid && (track.title[0] || track.artist[0])) {
     mqTitle.set(track.title[0] ? track.title : "Без названия", now);
     mqArtist.set(track.artist, now);
@@ -609,8 +967,8 @@ static void drawPlayer(uint32_t now) {
     mqTitle.dirty = mqArtist.dirty = true;
     forceBars = true;
   }
-  mqTitle.tick(X0, Y_TITLE, 292, 26, u8g2_font_10x20_t_cyrillic, dim ? P_DIM : P_FG, now);
-  mqArtist.tick(X0, Y_ARTIST, 292, 20, u8g2_font_9x15_t_cyrillic, dim ? P_DIM : T_PURPLE, now);
+  mqTitle.tick(X0, Y_TITLE, CW, H_TITLE, u8g2_font_inr30_t_cyrillic, dim ? P_DIM : P_FG, now);
+  mqArtist.tick(X0, Y_ARTIST, CW, H_ARTIST, u8g2_font_inr24_t_cyrillic, dim ? P_DIM : T_PURPLE, now);
 
   // позиция в треке: между сообщениями агента досчитываем сами
   uint32_t pos = track.pos_ms;
@@ -621,18 +979,23 @@ static void drawPlayer(uint32_t now) {
   int icon = !track.valid ? 0 : (int)track.status + 1;
   if (icon != cIcon || f) {
     cIcon = icon;
-    tft.fillRect(X0, Y_PROG, 16, 16, P_PANEL);
-    if (icon == 2) tft.fillTriangle(X0 + 2, Y_PROG + 1, X0 + 2, Y_PROG + 14, X0 + 14, Y_PROG + 7, P_GREEN);
-    else if (icon == 3) { tft.fillRect(X0 + 2, Y_PROG + 1, 4, 14, P_YELLOW); tft.fillRect(X0 + 9, Y_PROG + 1, 4, 14, P_YELLOW); }
-    else if (icon == 1) tft.fillRoundRect(X0 + 2, Y_PROG + 2, 12, 12, 2, P_DIM);
+    tft.fillRect(X0, Y_PROG, 24, 24, P_PANEL);
+    if (icon == 2)
+      tft.fillTriangle(X0 + 4, Y_PROG + 3, X0 + 4, Y_PROG + 21, X0 + 22, Y_PROG + 12, P_GREEN);
+    else if (icon == 3) {
+      tft.fillRect(X0 + 4, Y_PROG + 3, 6, 19, P_YELLOW);
+      tft.fillRect(X0 + 14, Y_PROG + 3, 6, 19, P_YELLOW);
+    } else if (icon == 1) {
+      tft.fillRoundRect(X0 + 5, Y_PROG + 5, 14, 14, 3, P_DIM);
+    }
   }
   static int cBar = -1;
   float frac = (track.valid && track.len_ms) ? 100.0f * pos / track.len_ms : 0;
-  int px = barPx(frac, 184);
+  int px = barPx(frac, 160);
   if (px != cBar || forceBars || f) {
     cBar = px;
-    if (dim) drawBar(36, Y_PROG + 4, 184, 8, px, P_GRAY, P_GRAY, P_PANEL, true);
-    else drawBar(36, Y_PROG + 4, 184, 8, px, P_BLUE, P_PURPLE, P_PANEL, true);
+    if (dim) drawBar(46, Y_PROG + 6, 160, 12, px, P_GRAY, P_GRAY, P_PANEL, true);
+    else drawBar(46, Y_PROG + 6, 160, 12, px, P_BLUE, P_PURPLE, P_PANEL, true);
   }
   static char cTime[32];
   char a[12], b[12], tm[32];
@@ -640,7 +1003,8 @@ static void drawPlayer(uint32_t now) {
   fmtTime(b, sizeof b, track.len_ms);
   if (track.valid) snprintf(tm, sizeof tm, "%s / %s", a, b);
   else tm[0] = 0;
-  if (changed(cTime, sizeof cTime, tm) | f) drawText(226, Y_PROG, 82, 16, tm, u8g2_font_6x13_t_cyrillic, P_FG, P_PANEL, 1);
+  if (changed(cTime, sizeof cTime, tm) | f)
+    drawText(212, Y_PROG, 92, H_PROG, tm, u8g2_font_8x13_t_cyrillic, P_FG, P_PANEL, 1);
 
   // громкость
   static int cVol = -2;
@@ -649,83 +1013,24 @@ static void drawPlayer(uint32_t now) {
     cVol = volume.pct;
     cMute = volume.muted;
     uint16_t col = volume.muted ? T_RED : T_AQUA;
-    int vpx = volume.valid ? barPx((float)volume.pct, 168) : 0;
-    if (volume.muted) drawBar(52, Y_VOL + 4, 168, 8, vpx, P_RED, P_RED, P_PANEL);
-    else drawBar(52, Y_VOL + 4, 168, 8, vpx, P_AQUA, P_GREEN, P_PANEL);
+    int vpx = volume.valid ? barPx((float)volume.pct, 154) : 0;
+    if (volume.muted) drawBar(60, Y_VOL + 7, 154, 12, vpx, P_RED, P_RED, P_PANEL, true);
+    else drawBar(60, Y_VOL + 7, 154, 12, vpx, P_AQUA, P_GREEN, P_PANEL, true);
     char vt[12];
     if (!volume.valid) snprintf(vt, sizeof vt, "--");
     else if (volume.muted) snprintf(vt, sizeof vt, "MUTE");
     else snprintf(vt, sizeof vt, "%d%%", volume.pct);
-    drawText(226, Y_VOL, 58, 16, vt, u8g2_font_6x13B_t_cyrillic, col, P_PANEL, 1);
+    drawText(222, Y_VOL, 54, H_VOL, vt, u8g2_font_10x20_t_cyrillic, col, P_PANEL, 1);
   }
   // лайк
   static int cLike = -2;
   if (track.liked != cLike || f) {
     cLike = track.liked;
-    drawHeart(290, Y_VOL, track.liked == 1);
+    drawHeart(282, Y_VOL + 3, track.liked == 1);
   }
+  // источник или временная подсказка про верхнюю ленту
+  drawSourceLine(now, dim, sf);
   forceBars = false;
-}
-
-static void metricRow(int i, float pct, const char* text, uint16_t col) {
-  static int cPx[6];
-  static uint16_t cCol[6];
-  static char cTxt[6][40];
-  int y = Y_MET + i * ROW_H;
-  int px = barPx(pct, 140);
-  if (px != cPx[i] || col != cCol[i] || rowForce) {
-    cPx[i] = px;
-    // градиент от приглушённого оттенка к полному цвету нагрузки
-    drawBar(56, y + 4, 140, 9, px, mix(col, P_TRACK, 120), col, P_PANEL);
-  }
-  if (changed(cTxt[i], sizeof cTxt[i], text) | (col != cCol[i]) | rowForce) {
-    drawText(202, y, 104, ROW_H, text, u8g2_font_6x13_t_cyrillic, pcOnline ? P_FG : P_DIM, P_PANEL);
-  }
-  cCol[i] = col;
-}
-
-static void drawMetrics() {
-  const Metrics& m = metrics;
-  rowForce = healMetrics;
-  healMetrics = false;
-  char t[40], a[12];
-  auto col = [&](float p) { return pcOnline ? loadColor(p) : P_DIM; };
-
-  // CPU
-  if (isnan(m.cpu_pct)) snprintf(t, sizeof t, "--");
-  else if (isnan(m.cpu_temp)) snprintf(t, sizeof t, "%.0f%%", m.cpu_pct);
-  else snprintf(t, sizeof t, "%.0f%%  %.0fC", m.cpu_pct, m.cpu_temp);
-  metricRow(0, m.cpu_pct, t, col(m.cpu_pct));
-  // GPU
-  if (isnan(m.gpu_pct)) snprintf(t, sizeof t, "--");
-  else {
-    int n = snprintf(t, sizeof t, "%.0f%%", m.gpu_pct);
-    if (!isnan(m.gpu_temp)) n += snprintf(t + n, sizeof t - n, "  %.0fC", m.gpu_temp);
-    if (!isnan(m.gpu_w)) snprintf(t + n, sizeof t - n, " %.0fW", m.gpu_w);
-  }
-  metricRow(1, m.gpu_pct, t, col(m.gpu_pct));
-  // RAM
-  fmtMB(a, sizeof a, m.ram_used_mb);
-  if (isnan(m.ram_pct)) snprintf(t, sizeof t, "--");
-  else snprintf(t, sizeof t, "%.0f%%  %s", m.ram_pct, a);
-  metricRow(2, m.ram_pct, t, col(m.ram_pct));
-  // SWAP: «!» если идёт активный обмен с диском
-  fmtMB(a, sizeof a, m.swap_used_mb);
-  bool swapping = (!isnan(m.swap_in) && m.swap_in > 1) || (!isnan(m.swap_out) && m.swap_out > 1);
-  if (isnan(m.swap_pct)) snprintf(t, sizeof t, "--");
-  else snprintf(t, sizeof t, "%.0f%%  %s%s", m.swap_pct, a, swapping ? " !" : "");
-  metricRow(3, m.swap_pct, t, swapping && pcOnline ? P_RED : col(m.swap_pct));
-  // DISK
-  if (isnan(m.disk_pct)) snprintf(t, sizeof t, "--");
-  else snprintf(t, sizeof t, "%.0f%%", m.disk_pct);
-  metricRow(4, m.disk_pct, t, col(m.disk_pct));
-  // PSI (давление: чем выше, тем ближе зависание). Полоса: 20% и больше это «полная»
-  float pm = isnan(m.psi_mem) ? 0 : m.psi_mem, pi = isnan(m.psi_io) ? 0 : m.psi_io;
-  float worst = pm > pi ? pm : pi;
-  if (isnan(m.psi_mem) && isnan(m.psi_io) && isnan(m.psi_cpu)) snprintf(t, sizeof t, "--");
-  else snprintf(t, sizeof t, "m%.1f i%.1f c%.1f", pm, pi, isnan(m.psi_cpu) ? 0 : m.psi_cpu);
-  float psiPct = worst * 5;
-  metricRow(5, psiPct, t, !pcOnline ? P_DIM : worst >= 15 ? P_RED : worst >= 5 ? P_YELLOW : P_GREEN);
 }
 
 // ---------------------------------------------------------------- меню
@@ -784,75 +1089,303 @@ static const char* menuTitle() {
   }
 }
 
-static void drawMenuPage(int X, int Y, int W, int H) {
-  const int x = X + 16, w = W - 32;
-  int y = Y + 42;
-  if (menuPage == MenuPage::Metrics) {
-    drawText(x, y, w, 24, "Скоро", u8g2_font_9x15_t_cyrillic, P_DIM, P_PANEL, 2);
-    drawText(x, y + 30, w, 20, "Страница метрик появится позже",
-             u8g2_font_6x13_t_cyrillic, P_DIM, P_PANEL, 2);
-  } else if (menuPage == MenuPage::Network) {
-    drawText(x, y, w, 24, "Скоро", u8g2_font_9x15_t_cyrillic, P_DIM, P_PANEL, 2);
-    drawText(x, y + 30, w, 20, "График RX/TX появится позже",
-             u8g2_font_6x13_t_cyrillic, P_DIM, P_PANEL, 2);
+// Кешированный текстовый блок: при обновлении данных перерисовываем только изменившиеся поля,
+// чтобы не мигать всей панелью меню.
+struct TextSlot {
+  char s[160] = "";
+  uint16_t col = 0;
+  bool valid = false;
+};
+
+static void drawSlot(TextSlot& c, int x, int y, int w, int h, const char* s, const uint8_t* font,
+                     uint16_t col, uint16_t bg, int align, bool force) {
+  if (!force && c.valid && c.col == col && !strcmp(c.s, s)) return;
+  drawText(x, y, w, h, s, font, col, bg, align);
+  copyStr(c.s, sizeof c.s, s);
+  c.col = col;
+  c.valid = true;
+}
+
+struct BarSlot {
+  int px = -1;
+  uint16_t col = 0;
+  bool valid = false;
+};
+
+static void drawBarSlot(BarSlot& c, int x, int y, int w, int h, int px, uint16_t col, bool force) {
+  if (!force && c.valid && c.px == px && c.col == col) return;
+  drawBar(x, y, w, h, px, mix(col, P_TRACK, 120), col, P_PANEL);
+  c.px = px;
+  c.col = col;
+  c.valid = true;
+}
+
+static void drawMetricsPage(int X, int Y, int W, int H, bool force) {
+  const int px = X + 16, pw = W - 32, py = Y + 38;
+  const int vis = 2;
+  const int total = metricsEnabledCount();
+  int maxScroll = total > vis ? total - vis : 0;
+  if (menuScroll < 0) menuScroll = 0;
+  if (menuScroll > maxScroll) menuScroll = maxScroll;
+
+  static TextSlot rowLabel[2], rowMain[2], rowDetail[2], indSlot, empty1, empty2;
+  static BarSlot rowBar[2];
+
+  if (total <= 0) {
+    drawSlot(empty1, px, py + 28, pw, 26, "Метрики выключены",
+             u8g2_font_9x15_t_cyrillic, P_DIM, P_PANEL, 2, force);
+    drawSlot(empty2, px, py + 58, pw, 20, "включи в metrics.config",
+             u8g2_font_6x13_t_cyrillic, P_DIM, P_PANEL, 2, force);
+    return;
+  }
+
+  for (int r = 0; r < vis; r++) {
+    const int id = metricIdAtEnabled(menuScroll + r);
+    if (id < 0) break;
+    const int y = py + r * 58;
+    char mainTxt[48], detail[128];
+    metricMainText((uint8_t)id, mainTxt, sizeof mainTxt);
+    metricDetailText((uint8_t)id, detail, sizeof detail);
+    const float pct = metricPct((uint8_t)id);
+    const uint16_t col = metricThresholdColor((uint8_t)id, pct);
+    drawSlot(rowLabel[r], px, y, 46, 20, metricName((uint8_t)id),
+             u8g2_font_9x15_t_cyrillic, metricColor((uint8_t)id), P_PANEL, 0, force);
+    drawSlot(rowMain[r], px + 50, y, pw - 50, 20, mainTxt,
+             u8g2_font_9x15_t_cyrillic, col, P_PANEL, 0, force);
+    drawBarSlot(rowBar[r], px, y + 23, pw, 10, barPx(pct, pw), col, force);
+    drawSlot(rowDetail[r], px, y + 37, pw, 16, detail,
+             u8g2_font_6x13_t_cyrillic, pcOnline ? P_FG : P_DIM, P_PANEL, 0, force);
+  }
+
+  if (total > vis) {
+    char ind[16];
+    int last = menuScroll + vis;
+    if (last > total) last = total;
+    snprintf(ind, sizeof ind, "%d-%d/%d", menuScroll + 1, last, total);
+    drawSlot(indSlot, X + W - 76, Y + 8, 62, 20, ind,
+             u8g2_font_6x13_t_cyrillic, P_DIM, P_PANEL, 1, force);
+  }
+}
+
+static int netHistIndex(int chrono) {
+  const int start = netHistCount < NET_HIST_LEN ? 0 : netHistNext;
+  return (start + chrono) % NET_HIST_LEN;
+}
+
+static void drawNetGraph(int gx, int gy, int gw, int gh, float scaleMax) {
+  // Рисуем в offscreen-буфер и отдаём на панель одним куском — без мигания при обновлении.
+  scratch.fillRect(0, 0, gw, gh, P_BG);
+  scratch.drawRect(0, 0, gw, gh, P_TRACK);
+  if (netHistCount <= 0) {
+    u8g2.begin(scratch);
+    u8g2.setFontMode(1);
+    u8g2.setFontDirection(0);
+    u8g2.setForegroundColor(P_DIM);
+    u8g2.setBackgroundColor(P_BG);
+    u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+    u8g2.setFontMode(1);
+    const char* msg = "нет данных";
+    int asc = u8g2.getFontAscent(), desc = u8g2.getFontDescent();
+    int base = (gh - (asc - desc)) / 2 + asc;
+    u8g2.drawUTF8((gw - u8g2.getUTF8Width(msg)) / 2, base, msg);
+    pushScratch(gx, gy, gw, gh);
+    return;
+  }
+  const uint16_t rxCol = color565(metricsCfg.netRxColor);
+  const uint16_t txCol = color565(metricsCfg.netTxColor);
+  int prevX = -1, prevRx = 0, prevTx = 0;
+  const float span = (float)(NET_HIST_LEN - 1);
+  for (int i = 0; i < netHistCount; i++) {
+    const int p = netHistIndex(i);
+    const float frx = netHistRx[p] / scaleMax;
+    const float ftx = netHistTx[p] / scaleMax;
+    const int x = (gw - 1) - (int)((float)(netHistCount - 1 - i) * (gw - 1) / span + 0.5f);
+    int yrx = (gh - 2) - (int)((frx > 1 ? 1 : frx) * (gh - 3) + 0.5f);
+    int ytx = (gh - 2) - (int)((ftx > 1 ? 1 : ftx) * (gh - 3) + 0.5f);
+    if (yrx < 1) yrx = 1;
+    if (ytx < 1) ytx = 1;
+    if (prevX >= 0) {
+      scratch.drawLine(prevX, prevRx, x, yrx, rxCol);
+      scratch.drawLine(prevX, prevTx, x, ytx, txCol);
+    } else {
+      scratch.drawPixel(x, yrx, rxCol);
+      scratch.drawPixel(x, ytx, txCol);
+    }
+    prevX = x; prevRx = yrx; prevTx = ytx;
+  }
+  pushScratch(gx, gy, gw, gh);
+}
+
+static void drawNetworkPage(int X, int Y, int W, int H, bool force) {
+  const int px = X + 16, pw = W - 32, py = Y + 34;
+  const int gy = py + 22, gh = 48;
+
+  float maxV = 0;
+  for (int i = 0; i < netHistCount; i++) {
+    const int p = netHistIndex(i);
+    if (netHistRx[p] > maxV) maxV = netHistRx[p];
+    if (netHistTx[p] > maxV) maxV = netHistTx[p];
+  }
+  const float scaleMax = netFixedScale ? 1048576.0f : (maxV > 0 ? maxV * 1.15f : 1024.0f);
+  char scaleStr[24], line[128];
+  fmtRate(scaleStr, sizeof scaleStr, scaleMax);
+  if (metrics.net_valid) {
+    char spd[16] = "";
+    if (metrics.net_speed_mbps > 0) snprintf(spd, sizeof spd, " %dM", metrics.net_speed_mbps);
+    snprintf(line, sizeof line, "%s%s · %s %s", metrics.net_iface[0] ? metrics.net_iface : "--",
+             spd, metrics.net_up ? "линк" : "нет линка", scaleStr);
   } else {
-    char buf[64];
-    snprintf(buf, sizeof buf, "fw %s", FW_VERSION);
-    drawText(x, y, w, 20, buf, u8g2_font_6x13_t_cyrillic, P_FG, P_PANEL);
-    snprintf(buf, sizeof buf, "IP %s", WiFi.localIP().toString().c_str());
-    drawText(x, y + 20, w, 20, buf, u8g2_font_6x13_t_cyrillic, P_FG, P_PANEL);
-    snprintf(buf, sizeof buf, "heap %u KB", (unsigned)(ESP.getFreeHeap() / 1024));
-    drawText(x, y + 40, w, 20, buf, u8g2_font_6x13_t_cyrillic, P_FG, P_PANEL);
-    snprintf(buf, sizeof buf, "RSSI %d dBm", (int)WiFi.RSSI());
-    drawText(x, y + 60, w, 20, buf, u8g2_font_6x13_t_cyrillic, P_FG, P_PANEL);
+    snprintf(line, sizeof line, "Сеть: нет данных");
+  }
+  static TextSlot headSlot, curSlot, totSlot, sessSlot;
+  drawSlot(headSlot, px, py, pw, 18, line, u8g2_font_8x13_t_cyrillic,
+           metrics.net_valid ? (metrics.net_up ? T_GREEN : T_RED) : P_DIM, P_PANEL, 0, force);
+
+  drawNetGraph(px, gy, pw, gh, scaleMax);
+
+  char rxS[24], txS[24], rxT[24], txT[24], rxSess[24], txSess[24];
+  fmtRate(rxS, sizeof rxS, metrics.net_rx_bps);
+  fmtRate(txS, sizeof txS, metrics.net_tx_bps);
+  snprintf(line, sizeof line, "RX %s  TX %s", rxS, txS);
+  drawSlot(curSlot, px, gy + gh + 4, pw, 20, line, u8g2_font_8x13_t_cyrillic,
+           pcOnline ? P_FG : P_DIM, P_PANEL, 0, force);
+
+  if (metrics.net_valid) {
+    fmtBytes(rxT, sizeof rxT, metrics.net_rx_total);
+    fmtBytes(txT, sizeof txT, metrics.net_tx_total);
+    fmtBytes(rxSess, sizeof rxSess, metrics.net_rx_session);
+    fmtBytes(txSess, sizeof txSess, metrics.net_tx_session);
+    snprintf(line, sizeof line, "всего: RX %s  TX %s", rxT, txT);
+    drawSlot(totSlot, px, gy + gh + 25, pw, 16, line, u8g2_font_6x13_t_cyrillic, P_FG, P_PANEL, 0, force);
+    snprintf(line, sizeof line, "сессия: RX %s  TX %s", rxSess, txSess);
+    drawSlot(sessSlot, px, gy + gh + 40, pw, 16, line, u8g2_font_6x13_t_cyrillic, P_FG, P_PANEL, 0, force);
+  } else {
+    drawSlot(totSlot, px, gy + gh + 25, pw, 16, "всего: --", u8g2_font_6x13_t_cyrillic, P_DIM, P_PANEL, 0, force);
+    drawSlot(sessSlot, px, gy + gh + 40, pw, 16, "сессия: --", u8g2_font_6x13_t_cyrillic, P_DIM, P_PANEL, 0, force);
+  }
+}
+
+static void drawBoardPage(int X, int Y, int W, int H, bool force) {
+  const int lx = X + 16, lw = 136, rx = X + 16 + lw + 6, rw = W - 32 - lw - 6;
+  const int py = Y + 38, rowH = 20;
+  static TextSlot slots[11];
+  char buf[64], up[32], tmp[20];
+
+  snprintf(buf, sizeof buf, "fw %s", FW_VERSION);
+  drawSlot(slots[0], lx, py + 0 * rowH, lw, 18, buf, u8g2_font_8x13_t_cyrillic, P_FG, P_PANEL, 0, force);
+  snprintf(buf, sizeof buf, "IP %s", WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "--");
+  drawSlot(slots[1], lx, py + 1 * rowH, lw, 18, buf, u8g2_font_8x13_t_cyrillic, P_FG, P_PANEL, 0, force);
+  fmtTemp(tmp, sizeof tmp, boardTempC(), true);
+  snprintf(buf, sizeof buf, "чип %s", tmp);
+  drawSlot(slots[2], lx, py + 2 * rowH, lw, 18, buf, u8g2_font_8x13_t_cyrillic, P_FG, P_PANEL, 0, force);
+  fmtUptime(up, sizeof up, millis() / 1000);
+  snprintf(buf, sizeof buf, "uptime %s", up);
+  drawSlot(slots[3], lx, py + 3 * rowH, lw, 18, buf, u8g2_font_8x13_t_cyrillic, P_FG, P_PANEL, 0, force);
+  snprintf(buf, sizeof buf, "heap %u/%uK", (unsigned)(ESP.getFreeHeap() / 1024),
+           (unsigned)(ESP.getMinFreeHeap() / 1024));
+  drawSlot(slots[4], lx, py + 4 * rowH, lw, 18, buf, u8g2_font_8x13_t_cyrillic, P_FG, P_PANEL, 0, force);
+
+  if (WiFi.status() == WL_CONNECTED) snprintf(buf, sizeof buf, "RSSI %d dBm", (int)WiFi.RSSI());
+  else snprintf(buf, sizeof buf, "RSSI --");
+  drawSlot(slots[5], rx, py + 0 * rowH, rw, 18, buf, u8g2_font_8x13_t_cyrillic, P_FG, P_PANEL, 0, force);
+  snprintf(buf, sizeof buf, "reset %s", resetReasonName());
+  drawSlot(slots[6], rx, py + 1 * rowH, rw, 18, buf, u8g2_font_8x13_t_cyrillic, P_FG, P_PANEL, 0, force);
+  auto compRow = [&](int r, const char* label, bool on) {
+    snprintf(buf, sizeof buf, "%s: %s", label, on ? "вкл" : "выкл");
+    drawSlot(slots[r], rx, py + r * rowH, rw, 18, buf, u8g2_font_8x13_t_cyrillic,
+             on ? T_GREEN : P_DIM, P_PANEL, 0, force);
+  };
+  compRow(7, "энкодер", compEncoder);
+  compRow(8, "экран", compDisplay);
+  compRow(9, "зад лента", compLightBack);
+  compRow(10, "верх лента", compLightTop);
+}
+
+// force=true — полная перерисовка страницы после очистки панели меню;
+// force=false — обновление только изменившихся полей (без мерцания).
+static void drawMenuPage(int X, int Y, int W, int H, bool force) {
+  if (menuPage == MenuPage::Metrics) drawMetricsPage(X, Y, W, H, force);
+  else if (menuPage == MenuPage::Network) drawNetworkPage(X, Y, W, H, force);
+  else drawBoardPage(X, Y, W, H, force);
+}
+
+static void drawMenuLive() {
+  if (!menuOpen) return;
+  if (menuPage == MenuPage::Main || menuPage == MenuPage::Sources) return;
+  drawMenuPage(12, 24, 296, 192, false);
+}
+
+// Строки списка рисуем каждая в offscreen-буфер и отдаём одним куском:
+// при прокрутке не мигает вся панель, обновляются только строки.
+static void drawMenuListRows() {
+  const int X = 12, Y = 24, W = 296, H = 192;
+  const int rowY = Y + 38, rowH = 24, maxRows = 5;
+  const int count = menuCount();
+  if (count <= 0) return;
+  if (menuSel < 0) menuSel = 0;
+  if (menuSel >= count) menuSel = count - 1;
+  if (menuTop > menuSel) menuTop = menuSel;
+  if (menuSel >= menuTop + maxRows) menuTop = menuSel - maxRows + 1;
+  if (menuTop < 0) menuTop = 0;
+  if (menuTop > count - maxRows) menuTop = count - maxRows;
+  if (menuTop < 0) menuTop = 0;
+
+  const int rowW = W - 16, rowH2 = rowH - 2;
+  for (int r = 0; r < maxRows; r++) {
+    const int idx = menuTop + r;
+    const int y = rowY + r * rowH;
+    if (idx >= count) {
+      scratch.fillRect(0, 0, rowW, rowH2, P_PANEL);
+      pushScratch(X + 8, y - 2, rowW, rowH2);
+      continue;
+    }
+    const bool sel = idx == menuSel;
+    if (sel) scratch.fillRoundRect(0, 0, rowW, rowH2, 6, P_BG);
+    else scratch.fillRect(0, 0, rowW, rowH2, P_PANEL);
+    char label[64], row[80];
+    menuLabel(idx, label, sizeof label);
+    snprintf(row, sizeof row, "%s%s", sel ? "> " : "  ", label);
+    u8g2.begin(scratch);
+    u8g2.setFontMode(1);
+    u8g2.setFontDirection(0);
+    u8g2.setForegroundColor(sel ? P_FG : P_DIM);
+    u8g2.setBackgroundColor(sel ? P_BG : P_PANEL);
+    u8g2.setFont(u8g2_font_10x20_t_cyrillic);
+    u8g2.setFontMode(1);
+    const int asc = u8g2.getFontAscent(), desc = u8g2.getFontDescent();
+    const int base = (rowH2 - (asc - desc)) / 2 + asc;
+    u8g2.drawUTF8(8, base, row);
+    pushScratch(X + 8, y - 2, rowW, rowH2);
   }
 }
 
 static void drawMenu() {
   const int X = 12, Y = 24, W = 296, H = 192;
-  const int rowY = Y + 34, rowH = 24, maxRows = 5;
+  const int rowY = Y + 38, rowH = 24;
   const bool listPage = menuPage == MenuPage::Main || menuPage == MenuPage::Sources;
   const int count = menuCount();
 
   tft.fillRoundRect(X, Y, W, H, 10, P_PANEL);
   tft.drawRoundRect(X, Y, W, H, 10, P_TRACK);
-  drawText(X + 10, Y + 4, W - 20, 24, menuTitle(),
-           u8g2_font_9x15_t_cyrillic, T_BLUE, P_PANEL, 2);
+  drawText(X + 10, Y + 4, W - 20, 26, menuTitle(),
+           u8g2_font_10x20_t_cyrillic, T_BLUE, P_PANEL, 2);
 
   if (!listPage) {
-    drawMenuPage(X, Y, W, H);
+    drawMenuPage(X, Y, W, H, true);
   } else if (count <= 0) {
-    drawText(X + 12, rowY + 36, W - 24, 24, "Нет источников",
-             u8g2_font_9x15_t_cyrillic, P_DIM, P_PANEL, 2);
-    drawText(X + 12, rowY + 64, W - 24, 20, "ПК не подключён?",
-             u8g2_font_6x13_t_cyrillic, P_DIM, P_PANEL, 2);
+    drawText(X + 12, rowY + 32, W - 24, 26, "Нет источников",
+             u8g2_font_10x20_t_cyrillic, P_DIM, P_PANEL, 2);
+    drawText(X + 12, rowY + 62, W - 24, 20, "ПК не подключён?",
+             u8g2_font_8x13_t_cyrillic, P_DIM, P_PANEL, 2);
   } else {
-    if (menuSel < 0) menuSel = 0;
-    if (menuSel >= count) menuSel = count - 1;
-    if (menuTop > menuSel) menuTop = menuSel;
-    if (menuSel >= menuTop + maxRows) menuTop = menuSel - maxRows + 1;
-    if (menuTop < 0) menuTop = 0;
-    if (menuTop > count - maxRows) menuTop = count - maxRows;
-    if (menuTop < 0) menuTop = 0;
-
-    for (int r = 0; r < maxRows; r++) {
-      const int idx = menuTop + r;
-      const int y = rowY + r * rowH;
-      if (idx >= count) break;
-      const bool sel = idx == menuSel;
-      if (sel) tft.fillRoundRect(X + 8, y - 2, W - 16, rowH - 2, 6, P_BG);
-      else tft.fillRect(X + 8, y - 2, W - 16, rowH - 2, P_PANEL);
-      char label[64], row[80];
-      menuLabel(idx, label, sizeof label);
-      snprintf(row, sizeof row, "%s%s", sel ? "> " : "  ", label);
-      drawText(X + 16, y, W - 32, rowH - 2, row,
-               u8g2_font_9x15_t_cyrillic, sel ? P_FG : P_DIM,
-               sel ? P_BG : P_PANEL);
-    }
+    drawMenuListRows();
   }
 
-  drawText(X + 10, Y + H - 24, W - 20, 20,
-           listPage ? "крути · нажми · удержи" : "нажми: play/pause · удерж: назад",
+  const char* foot = listPage ? "крути · нажми · удержи"
+                    : menuPage == MenuPage::Metrics ? "крути: прокрутка · нажми · удержи"
+                    : menuPage == MenuPage::Network ? "крути: масштаб · нажми · удержи"
+                    : "нажми: play/pause · удерж: назад";
+  drawText(X + 10, Y + H - 24, W - 20, 18, foot,
            u8g2_font_6x13_t_cyrillic, P_DIM, P_PANEL, 2);
 }
 
@@ -865,7 +1398,6 @@ static void redrawAll() {
   uint32_t now = millis();
   drawPlayer(now);
   drawStatus(now);
-  drawMetrics();
 }
 
 // ---------------------------------------------------------------- протокол
@@ -883,6 +1415,9 @@ static void openMenu(uint32_t now);
 static bool ambiShouldRun();
 static void sendAmbiConfig();
 static void sendAmbiDemand();
+static void sendMetricsConfig();
+static void recordNetHistory();
+static void sendNetHistory(uint8_t num);
 static void updateAmbiDemand();
 static void saveAmbiConfig();
 static void loadAmbiConfig();
@@ -970,6 +1505,61 @@ static const char* sceneName(Scene s) {
   return s == Scene::Desk ? "desk" : s == Scene::AllOff ? "all_off" : "normal";
 }
 
+static size_t appendf(char* buf, size_t cap, size_t n, const char* fmt, ...) {
+  if (n >= cap - 1) return cap - 1;
+  va_list ap;
+  va_start(ap, fmt);
+  int k = vsnprintf(buf + n, cap - n, fmt, ap);
+  va_end(ap);
+  if (k < 0) return n;
+  size_t nn = n + (size_t)k;
+  return nn < cap ? nn : cap - 1;
+}
+
+static size_t formatMetricsCfgJson(char* buf, size_t cap) {
+  size_t n = 0;
+  n = appendf(buf, cap, n, "{\"interval_ms\":%u,\"order\":[", (unsigned)metricsCfg.intervalMs);
+  for (int i = 0; i < metricsCfg.orderCount; i++)
+    n = appendf(buf, cap, n, "%s\"%s\"", i ? "," : "", metricKey(metricsCfg.order[i]));
+  n = appendf(buf, cap, n, "],\"enabled\":{");
+  for (int i = 0; i < M_COUNT; i++)
+    n = appendf(buf, cap, n, "%s\"%s\":%s", i ? "," : "", metricKey(i),
+                (metricsCfg.enabledMask & (1u << i)) ? "true" : "false");
+  n = appendf(buf, cap, n, "},\"main\":[");
+  for (int i = 0; i < metricsCfg.mainCount; i++)
+    n = appendf(buf, cap, n, "%s\"%s\"", i ? "," : "", metricKey(metricsCfg.mainIds[i]));
+  n = appendf(buf, cap, n,
+              "],\"units\":{\"temp\":\"%s\",\"mem\":\"%s\",\"net\":\"%s\",\"freq\":\"%s\"},",
+              metricsCfg.unitTemp, metricsCfg.unitMem, metricsCfg.unitNet, metricsCfg.unitFreq);
+  n = appendf(buf, cap, n, "\"colors\":{");
+  for (int i = 0; i < M_COUNT; i++)
+    n = appendf(buf, cap, n, "%s\"%s\":\"#%06x\"", i ? "," : "", metricKey(i), (unsigned)metricsCfg.colors[i]);
+  n = appendf(buf, cap, n,
+              "},\"thresholds\":{\"warn\":%u,\"crit\":%u},\"net\":{\"rx_color\":\"#%06x\","
+              "\"tx_color\":\"#%06x\",\"scale\":\"%s\"}}",
+              (unsigned)metricsCfg.warn, (unsigned)metricsCfg.crit,
+              (unsigned)metricsCfg.netRxColor, (unsigned)metricsCfg.netTxColor, metricsCfg.netScale);
+  return n;
+}
+
+static size_t formatBoardJson(char* buf, size_t cap) {
+  const float t = boardTempC();
+  char temp[24], rssi[16], ip[24] = "";
+  if (isnan(t)) snprintf(temp, sizeof temp, "null");
+  else snprintf(temp, sizeof temp, "%.1f", t);
+  if (WiFi.status() == WL_CONNECTED) {
+    snprintf(rssi, sizeof rssi, "%d", (int)WiFi.RSSI());
+    snprintf(ip, sizeof ip, "%s", WiFi.localIP().toString().c_str());
+  } else {
+    snprintf(rssi, sizeof rssi, "null");
+  }
+  return snprintf(buf, cap,
+                  "{\"temp_c\":%s,\"uptime_s\":%u,\"heap_free\":%u,\"heap_min\":%u,"
+                  "\"rssi\":%s,\"ip\":\"%s\",\"fw\":\"%s\",\"reset_reason\":\"%s\"}",
+                  temp, (unsigned)(millis() / 1000), (unsigned)ESP.getFreeHeap(),
+                  (unsigned)ESP.getMinFreeHeap(), rssi, ip, FW_VERSION, resetReasonName());
+}
+
 static size_t buildState(char* buf, size_t cap) {
   const LightCfg backOut = effectiveCfg(false);
   const LightCfg topOut = effectiveCfg(true);
@@ -1025,6 +1615,14 @@ static size_t buildState(char* buf, size_t cap) {
   ledsJson[0] = 0;
 #endif
 
+  char metricsJson[768], compJson[192], boardJson[256];
+  formatMetricsCfgJson(metricsJson, sizeof metricsJson);
+  snprintf(compJson, sizeof compJson,
+           "{\"encoder\":%s,\"display\":%s,\"light_back\":%s,\"light_top\":%s}",
+           compEncoder ? "true" : "false", compDisplay ? "true" : "false",
+           compLightBack ? "true" : "false", compLightTop ? "true" : "false");
+  formatBoardJson(boardJson, sizeof boardJson);
+
   char prompt[96];
   const uint32_t nowMs = millis();
   if (promptActive(nowMs)) {
@@ -1048,7 +1646,9 @@ static size_t buildState(char* buf, size_t cap) {
                   "\"enabled\":%s,\"auto\":%s,\"output\":\"%s\",\"sample\":\"%s\","
                   "\"bottom_pct\":%u,\"zones\":%u,\"reverse\":%s,\"fps\":%u,"
                   "\"smoothing_ms\":%u,\"gamma\":%u.%u,\"brightness\":%u,"
-                  "\"black_off\":%s,\"max_width\":%u,\"preview\":%s,\"color_invert\":%s}},"
+                  "\"black_off\":%s,\"max_width\":%u,\"preview\":%s,\"color_invert\":%s},"
+                  "\"metrics\":%s},"
+                  "\"components\":%s,\"board\":%s,"
                   "\"lights\":{"
                   "\"back\":{\"mode\":\"%s\",\"color\":\"%s\",\"brightness\":%u,\"speed\":%u},"
                   "\"top\":{\"mode\":\"%s\",\"color\":\"%s\",\"brightness\":%u,\"speed\":%u}},"
@@ -1073,7 +1673,7 @@ static size_t buildState(char* buf, size_t cap) {
                   (unsigned)(ambiCfg.gammaX10 / 10), (unsigned)(ambiCfg.gammaX10 % 10),
                   (unsigned)ambiCfg.brightness, ambiCfg.blackOff ? "true" : "false",
                   (unsigned)ambiCfg.maxWidth, ambiCfg.preview ? "true" : "false",
-                  ambiCfg.colorInvert ? "true" : "false",
+                  ambiCfg.colorInvert ? "true" : "false", metricsJson, compJson, boardJson,
                   modeName(backOut.mode), bc, (unsigned)backOut.brightness, (unsigned)backOut.speed,
                   modeName(topOut.mode), tc, (unsigned)topOut.brightness, (unsigned)topOut.speed,
                   modeName(backOut.mode), modeName(topOut.mode),
@@ -1085,7 +1685,7 @@ static size_t buildState(char* buf, size_t cap) {
 }
 
 static void sendState(uint8_t num) {
-  static char buf[2048];
+  static char buf[4096];
   size_t n = buildState(buf, sizeof buf);
   if (n >= sizeof buf) n = sizeof buf - 1;
   ws.sendTXT(num, buf, n);
@@ -1138,11 +1738,45 @@ static bool hasWebClient() {
 }
 
 static void broadcastState() {
-  static char buf[2048];
+  static char buf[4096];
   size_t n = buildState(buf, sizeof buf);
   if (n >= sizeof buf) n = sizeof buf - 1;
   for (uint8_t i = 0; i < WEBSOCKETS_SERVER_CLIENT_MAX; i++)
     if (roles[i] != Role::None) ws.sendTXT(i, buf, n);
+}
+
+static void sendMetricsConfig() {
+  char buf[80];
+  int n = snprintf(buf, sizeof buf, "{\"t\":\"metrics.config\",\"interval_ms\":%u}",
+                   (unsigned)metricsCfg.intervalMs);
+  for (uint8_t i = 0; i < WEBSOCKETS_SERVER_CLIENT_MAX; i++)
+    if (roles[i] == Role::Agent) ws.sendTXT(i, buf, n);
+}
+
+static void recordNetHistory() {
+  if (!metrics.net_valid || isnan(metrics.net_rx_bps) || isnan(metrics.net_tx_bps)) return;
+  if (metrics.net_iface[0]) copyStr(netHistIface, sizeof netHistIface, metrics.net_iface);
+  netHistRx[netHistNext] = metrics.net_rx_bps < 0 ? 0 : metrics.net_rx_bps;
+  netHistTx[netHistNext] = metrics.net_tx_bps < 0 ? 0 : metrics.net_tx_bps;
+  netHistNext = (netHistNext + 1) % NET_HIST_LEN;
+  if (netHistCount < NET_HIST_LEN) netHistCount++;
+}
+
+static void sendNetHistory(uint8_t num) {
+  static char buf[4096];
+  size_t n = 0;
+  const char* iface = netHistIface[0] ? netHistIface : metrics.net_iface;
+  n = appendf(buf, sizeof buf, n,
+              "{\"t\":\"net.history\",\"iface\":\"%s\",\"interval_ms\":%u,\"samples\":[",
+              iface, (unsigned)metricsCfg.intervalMs);
+  for (int i = 0; i < netHistCount; i++) {
+    const int p = netHistIndex(i);
+    n = appendf(buf, sizeof buf, n, "%s[%.1f,%.1f]", i ? "," : "",
+                netHistRx[p], netHistTx[p]);
+    if (n >= sizeof buf - 32) break;
+  }
+  n = appendf(buf, sizeof buf, n, "]}");
+  ws.sendTXT(num, buf, n);
 }
 
 // Применить список MPRIS-плееров от агента. Выбранный источник хранится на
@@ -1174,7 +1808,12 @@ static void applySources(JsonVariantConst d) {
   }
   if (*sourceId && strcmp(active, sourceId)) sendSourceSet();
 
-  if (menuOpen) drawMenu();
+  if (menuOpen) {
+    if ((menuPage == MenuPage::Main || menuPage == MenuPage::Sources) && menuCount() > 0)
+      drawMenuListRows();
+    else
+      drawMenu();
+  }
   broadcastSources();
   broadcastState();
 }
@@ -1194,7 +1833,7 @@ static void selectSource(int idx, uint32_t now) {
   }
   if (menuOpen && menuPage == MenuPage::Sources) {
     menuSel = idx;
-    drawMenu();
+    drawMenuListRows();
   }
   lastActivityMs = now;
   if (sleeping) wakeBoard(now, "выбор источника");
@@ -1246,6 +1885,7 @@ static void handleText(uint8_t num, const char* payload, size_t length, uint32_t
       ambiDemandKnown = true;
       sendAmbiConfig();
       sendAmbiDemand();
+      sendMetricsConfig();
 #ifdef LEDS_REMOTE
       // Если плата-лент уже найдена, агент сразу узнаёт её адрес для IK-кадров.
       if (!ledsIpValid) ledsSyncAll();
@@ -1279,7 +1919,12 @@ static void handleText(uint8_t num, const char* payload, size_t length, uint32_t
       if (roles[num] == Role::Agent) { applyVolume(doc, volume); relayToWeb(payload, length); }
       break;
     case Msg::Metrics:
-      if (roles[num] == Role::Agent) { applyMetrics(doc, metrics); relayToWeb(payload, length); }
+      if (roles[num] == Role::Agent) {
+        applyMetrics(doc, metrics);
+        recordNetHistory();
+        relayToWeb(payload, length);
+        if (menuOpen) drawMenuLive();
+      }
       break;
     case Msg::Idle:
       if (roles[num] == Role::Agent) {
@@ -1331,12 +1976,23 @@ static void handleText(uint8_t num, const char* payload, size_t length, uint32_t
     case Msg::ConfigSet: {
       lastActivityMs = now;
       if (sleeping) wakeBoard(now, "config.set");
+      if (length > 2048) {
+        sendError(num, t, "too_large");
+        break;
+      }
       const char* err = applyConfig(doc);
-      if (err) sendError(num, t, err);
-      else {
+      if (err) {
+        if (!strncmp(err, "unknown_key", 11) || !strcmp(err, "too_large")) sendError(num, t, err);
+        else {
+          char msg[128];
+          snprintf(msg, sizeof msg, "invalid_config: %s", err);
+          sendError(num, t, msg);
+        }
+      } else {
 #ifdef LEDS_REMOTE
         ledsSyncAll();   // transition_ms, ambi.config и т.п.
 #endif
+        if (menuOpen) drawMenu();
         broadcastState();
       }
       break;
@@ -1358,6 +2014,9 @@ static void handleText(uint8_t num, const char* payload, size_t length, uint32_t
     case Msg::StateGet:
       sendState(num);
       if (roles[num] == Role::Web) sendSources(num);
+      break;
+    case Msg::NetHistoryGet:
+      sendNetHistory(num);
       break;
     case Msg::Unsupported:
       sendError(num, t, "не реализовано в этой прошивке");
@@ -1501,6 +2160,7 @@ static void menuActivate(int idx, uint32_t now) {
       menuPage = MenuPage::Metrics;
       menuSel = 0;
       menuTop = 0;
+      menuScroll = 0;
       drawMenu();
       break;
     case MI_ALL:
@@ -1687,11 +2347,25 @@ static void pollEncoder(uint32_t now) {
     if (encCfg.invertRotation) d = -d;
     wakeBoard(now, "энкодер");
     if (menuOpen) {
-      const int count = menuCount();
-      if (count > 0) {
-        menuSel = (menuSel + d) % count;
-        if (menuSel < 0) menuSel += count;
-        drawMenu();
+      if (pressed) rotated = true;
+      if (menuPage == MenuPage::Metrics) {
+        const int total = metricsEnabledCount();
+        const int maxScroll = total > 2 ? total - 2 : 0;
+        menuScroll += d;
+        if (menuScroll < 0) menuScroll = 0;
+        if (menuScroll > maxScroll) menuScroll = maxScroll;
+        drawMenuLive();
+      } else if (menuPage == MenuPage::Network) {
+        netFixedScale = !netFixedScale;
+        drawMenuLive();
+      } else {
+        const int count = menuCount();
+        if (count > 0) {
+          menuSel = (menuSel + d) % count;
+          if (menuSel < 0) menuSel += count;
+          if (menuPage == MenuPage::Main || menuPage == MenuPage::Sources) drawMenuListRows();
+          else drawMenu();
+        }
       }
       return;
     }
@@ -2679,6 +3353,301 @@ static void setupLedStrips() {
 #endif
 
 // ---------------------------------------------------------------- UI: подсветка, сон, настройки
+static bool parseHexColor(const char* s, uint32_t& out) {
+  if (!s || strlen(s) != 7 || s[0] != '#') return false;
+  uint32_t v = 0;
+  for (int i = 1; i < 7; i++) {
+    const char ch = s[i];
+    int d = -1;
+    if (ch >= '0' && ch <= '9') d = ch - '0';
+    else if (ch >= 'a' && ch <= 'f') d = ch - 'a' + 10;
+    else if (ch >= 'A' && ch <= 'F') d = ch - 'A' + 10;
+    else return false;
+    v = (v << 4) | (uint32_t)d;
+  }
+  out = v & 0xFFFFFF;
+  return true;
+}
+
+static void normalizeUnit(char* dst, size_t cap, const char* s, const char* const* allowed, int n) {
+  if (s) {
+    for (int i = 0; i < n; i++)
+      if (!strcmp(s, allowed[i])) { copyStr(dst, cap, s); return; }
+  }
+  copyStr(dst, cap, "auto");
+}
+
+static int parseCsvMetricIds(const char* s, uint8_t* out, int maxn) {
+  int cnt = 0;
+  const char* p = s ? s : "";
+  while (*p && cnt < maxn) {
+    const char* comma = strchr(p, ',');
+    size_t len = comma ? (size_t)(comma - p) : strlen(p);
+    char key[16];
+    if (len >= sizeof key) len = sizeof key - 1;
+    memcpy(key, p, len);
+    key[len] = 0;
+    const int id = parseMetricKey(key);
+    if (id >= 0) {
+      bool dup = false;
+      for (int i = 0; i < cnt; i++) if (out[i] == (uint8_t)id) dup = true;
+      if (!dup) out[cnt++] = (uint8_t)id;
+    }
+    if (!comma) break;
+    p = comma + 1;
+  }
+  return cnt;
+}
+
+static void formatCsvMetricIds(const uint8_t* ids, int cnt, char* out, size_t cap) {
+  size_t n = 0;
+  if (cap) out[0] = 0;
+  for (int i = 0; i < cnt && i < M_COUNT; i++) {
+    if (n >= cap - 1) break;
+    int k = snprintf(out + n, cap - n, "%s%s", i ? "," : "", metricKey(ids[i]));
+    if (k < 0 || n + (size_t)k >= cap) break;
+    n += (size_t)k;
+  }
+}
+
+static void loadMetricsConfig() {
+  static const char* TEMP_UNITS[] = {"auto", "C", "F"};
+  static const char* MEM_UNITS[] = {"auto", "MB", "GB"};
+  static const char* NET_UNITS[] = {"auto", "B/s", "KB/s", "MB/s", "Mbit/s"};
+  static const char* FREQ_UNITS[] = {"auto", "MHz", "GHz"};
+  static const char* NET_SCALES[] = {"auto", "fixed"};
+  static const uint32_t DEF_COLORS[M_COUNT] = {0xa9b665, 0x7daea3, 0xd3869b, 0xe78a4e, 0x89b482, 0xd8a657};
+  if (!uiPrefs.begin("ui", true)) return;
+
+  metricsCfg.intervalMs = uiPrefs.getUShort("m_iv", 1000);
+  if (metricsCfg.intervalMs < 500) metricsCfg.intervalMs = 500;
+  if (metricsCfg.intervalMs > 10000) metricsCfg.intervalMs = 10000;
+  metricsCfg.enabledMask = uiPrefs.getUChar("m_en", (uint8_t)((1u << M_COUNT) - 1)) & (uint8_t)((1u << M_COUNT) - 1);
+
+  char buf[160];
+  const uint8_t defOrder[M_COUNT] = {M_CPU, M_RAM, M_GPU, M_SWAP, M_DISK, M_ZRAM};
+  String so = uiPrefs.getString("m_ord", "cpu,ram,gpu,swap,disk,zram");
+  int cnt = parseCsvMetricIds(so.c_str(), metricsCfg.order, M_COUNT);
+  if (cnt == 0 && uiPrefs.isKey("m_ord") == false) {
+    memcpy(metricsCfg.order, defOrder, sizeof defOrder);
+    cnt = M_COUNT;
+  }
+  metricsCfg.orderCount = (uint8_t)cnt;
+
+  String sm = uiPrefs.getString("m_main", "cpu,gpu,ram");
+  metricsCfg.mainCount = (uint8_t)parseCsvMetricIds(sm.c_str(), metricsCfg.mainIds, 3);
+
+  String u = uiPrefs.getString("m_ut", "C");
+  copyStr(buf, sizeof buf, u.c_str());
+  normalizeUnit(metricsCfg.unitTemp, sizeof metricsCfg.unitTemp, buf, TEMP_UNITS, 3);
+  u = uiPrefs.getString("m_um", "auto");
+  copyStr(buf, sizeof buf, u.c_str());
+  normalizeUnit(metricsCfg.unitMem, sizeof metricsCfg.unitMem, buf, MEM_UNITS, 3);
+  u = uiPrefs.getString("m_un", "auto");
+  copyStr(buf, sizeof buf, u.c_str());
+  normalizeUnit(metricsCfg.unitNet, sizeof metricsCfg.unitNet, buf, NET_UNITS, 5);
+  u = uiPrefs.getString("m_uf", "auto");
+  copyStr(buf, sizeof buf, u.c_str());
+  normalizeUnit(metricsCfg.unitFreq, sizeof metricsCfg.unitFreq, buf, FREQ_UNITS, 3);
+  u = uiPrefs.getString("m_ns", "auto");
+  copyStr(buf, sizeof buf, u.c_str());
+  normalizeUnit(metricsCfg.netScale, sizeof metricsCfg.netScale, buf, NET_SCALES, 2);
+
+  for (int i = 0; i < M_COUNT; i++) {
+    char key[12];
+    snprintf(key, sizeof key, "m_c%d", i);
+    metricsCfg.colors[i] = uiPrefs.getUInt(key, DEF_COLORS[i]) & 0xFFFFFF;
+  }
+  metricsCfg.warn = uiPrefs.getUChar("m_warn", 60);
+  metricsCfg.crit = uiPrefs.getUChar("m_crit", 85);
+  if (metricsCfg.warn >= metricsCfg.crit || metricsCfg.crit > 100) {
+    metricsCfg.warn = 60;
+    metricsCfg.crit = 85;
+  }
+  metricsCfg.netRxColor = uiPrefs.getUInt("m_nrx", 0x89b482) & 0xFFFFFF;
+  metricsCfg.netTxColor = uiPrefs.getUInt("m_ntx", 0x7daea3) & 0xFFFFFF;
+  uiPrefs.end();
+  netFixedScale = !strcmp(metricsCfg.netScale, "fixed");
+}
+
+static void saveMetricsConfig() {
+  if (!uiPrefs.begin("ui", false)) return;
+  uiPrefs.putUShort("m_iv", metricsCfg.intervalMs);
+  uiPrefs.putUChar("m_en", metricsCfg.enabledMask);
+  char buf[64];
+  formatCsvMetricIds(metricsCfg.order, metricsCfg.orderCount, buf, sizeof buf);
+  uiPrefs.putString("m_ord", buf);
+  formatCsvMetricIds(metricsCfg.mainIds, metricsCfg.mainCount, buf, sizeof buf);
+  uiPrefs.putString("m_main", buf);
+  uiPrefs.putString("m_ut", metricsCfg.unitTemp);
+  uiPrefs.putString("m_um", metricsCfg.unitMem);
+  uiPrefs.putString("m_un", metricsCfg.unitNet);
+  uiPrefs.putString("m_uf", metricsCfg.unitFreq);
+  uiPrefs.putString("m_ns", metricsCfg.netScale);
+  for (int i = 0; i < M_COUNT; i++) {
+    char key[12];
+    snprintf(key, sizeof key, "m_c%d", i);
+    uiPrefs.putUInt(key, metricsCfg.colors[i] & 0xFFFFFF);
+  }
+  uiPrefs.putUChar("m_warn", metricsCfg.warn);
+  uiPrefs.putUChar("m_crit", metricsCfg.crit);
+  uiPrefs.putUInt("m_nrx", metricsCfg.netRxColor & 0xFFFFFF);
+  uiPrefs.putUInt("m_ntx", metricsCfg.netTxColor & 0xFFFFFF);
+  uiPrefs.end();
+}
+
+static const char* applyMetricsConfig(JsonVariantConst v) {
+  if (!v.is<JsonObjectConst>()) return "metrics.config: нужен объект";
+  static const char* TEMP_UNITS[] = {"auto", "C", "F"};
+  static const char* MEM_UNITS[] = {"auto", "MB", "GB"};
+  static const char* NET_UNITS[] = {"auto", "B/s", "KB/s", "MB/s", "Mbit/s"};
+  static const char* FREQ_UNITS[] = {"auto", "MHz", "GHz"};
+  static const char* NET_SCALES[] = {"auto", "fixed"};
+  MetricsCfg tmp = metricsCfg;
+  JsonObjectConst c = v.as<JsonObjectConst>();
+
+  JsonVariantConst iv = c["interval_ms"];
+  if (!iv.isNull()) {
+    if (!iv.is<int>()) return "metrics.interval_ms: 500..10000";
+    int x = iv.as<int>();
+    if (x < 500 || x > 10000) return "metrics.interval_ms: 500..10000";
+    tmp.intervalMs = (uint16_t)x;
+  }
+
+  JsonVariantConst ord = c["order"];
+  if (!ord.isNull()) {
+    if (!ord.is<JsonArrayConst>()) return "metrics.order: массив строк";
+    JsonArrayConst arr = ord.as<JsonArrayConst>();
+    if (arr.size() > M_COUNT) return "metrics.order: не больше 6";
+    uint8_t ids[M_COUNT];
+    int cnt = 0;
+    for (JsonVariantConst it : arr) {
+      if (!it.is<const char*>()) return "metrics.order: массив строк";
+      int id = parseMetricKey(it.as<const char*>());
+      if (id < 0) return "metrics.order: неизвестная метрика";
+      for (int j = 0; j < cnt; j++) if (ids[j] == (uint8_t)id) return "metrics.order: дубль";
+      ids[cnt++] = (uint8_t)id;
+    }
+    tmp.orderCount = (uint8_t)cnt;
+    for (int i = 0; i < cnt; i++) tmp.order[i] = ids[i];
+  }
+
+  JsonVariantConst en = c["enabled"];
+  if (!en.isNull()) {
+    if (!en.is<JsonObjectConst>()) return "metrics.enabled: нужен объект";
+    JsonObjectConst obj = en.as<JsonObjectConst>();
+    uint8_t mask = tmp.enabledMask;
+    for (JsonPairConst kv : obj) {
+      int id = parseMetricKey(kv.key().c_str());
+      if (id < 0) continue;
+      if (!kv.value().is<bool>()) return "metrics.enabled: bool";
+      if (kv.value().as<bool>()) mask |= (uint8_t)(1u << id);
+      else mask &= (uint8_t)~(1u << id);
+    }
+    tmp.enabledMask = mask;
+  }
+
+  JsonVariantConst mn = c["main"];
+  if (!mn.isNull()) {
+    if (!mn.is<JsonArrayConst>()) return "metrics.main: массив строк";
+    JsonArrayConst arr = mn.as<JsonArrayConst>();
+    if (arr.size() > 3) return "metrics.main: до 3 метрик";
+    uint8_t ids[3];
+    int cnt = 0;
+    for (JsonVariantConst it : arr) {
+      if (!it.is<const char*>()) return "metrics.main: массив строк";
+      int id = parseMetricKey(it.as<const char*>());
+      if (id < 0) return "metrics.main: неизвестная метрика";
+      for (int j = 0; j < cnt; j++) if (ids[j] == (uint8_t)id) return "metrics.main: дубль";
+      ids[cnt++] = (uint8_t)id;
+    }
+    tmp.mainCount = (uint8_t)cnt;
+    for (int i = 0; i < cnt; i++) tmp.mainIds[i] = ids[i];
+  }
+
+  JsonVariantConst un = c["units"];
+  if (!un.isNull()) {
+    if (!un.is<JsonObjectConst>()) return "metrics.units: нужен объект";
+    JsonObjectConst obj = un.as<JsonObjectConst>();
+    struct U { const char* key; char* dst; size_t cap; const char* const* allowed; int n; };
+    U units[] = {
+      {"temp", tmp.unitTemp, sizeof tmp.unitTemp, TEMP_UNITS, 3},
+      {"mem", tmp.unitMem, sizeof tmp.unitMem, MEM_UNITS, 3},
+      {"net", tmp.unitNet, sizeof tmp.unitNet, NET_UNITS, 5},
+      {"freq", tmp.unitFreq, sizeof tmp.unitFreq, FREQ_UNITS, 3},
+    };
+    for (const U& u : units) {
+      JsonVariantConst j = obj[u.key];
+      if (j.isNull()) continue;
+      if (!j.is<const char*>()) return "metrics.units: строки";
+      normalizeUnit(u.dst, u.cap, j.as<const char*>(), u.allowed, u.n);
+    }
+  }
+
+  JsonVariantConst col = c["colors"];
+  if (!col.isNull()) {
+    if (!col.is<JsonObjectConst>()) return "metrics.colors: нужен объект";
+    JsonObjectConst obj = col.as<JsonObjectConst>();
+    for (uint8_t id = 0; id < M_COUNT; id++) {
+      JsonVariantConst j = obj[metricKey(id)];
+      if (j.isNull()) continue;
+      if (!j.is<const char*>()) return "metrics.colors: #rrggbb";
+      uint32_t rgb;
+      if (!parseHexColor(j.as<const char*>(), rgb)) return "metrics.colors: #rrggbb";
+      tmp.colors[id] = rgb;
+    }
+  }
+
+  JsonVariantConst thr = c["thresholds"];
+  if (!thr.isNull()) {
+    if (!thr.is<JsonObjectConst>()) return "metrics.thresholds: нужен объект";
+    JsonObjectConst obj = thr.as<JsonObjectConst>();
+    int warn = tmp.warn, crit = tmp.crit;
+    JsonVariantConst jw = obj["warn"], jc = obj["crit"];
+    if (!jw.isNull()) {
+      if (!jw.is<int>()) return "metrics.thresholds: 0..100";
+      warn = jw.as<int>();
+    }
+    if (!jc.isNull()) {
+      if (!jc.is<int>()) return "metrics.thresholds: 0..100";
+      crit = jc.as<int>();
+    }
+    if (warn < 0 || warn > 100 || crit < 0 || crit > 100) return "metrics.thresholds: 0..100";
+    if (warn >= crit) return "metrics.thresholds: warn < crit";
+    tmp.warn = (uint8_t)warn;
+    tmp.crit = (uint8_t)crit;
+  }
+
+  JsonVariantConst net = c["net"];
+  if (!net.isNull()) {
+    if (!net.is<JsonObjectConst>()) return "metrics.net: нужен объект";
+    JsonObjectConst obj = net.as<JsonObjectConst>();
+    JsonVariantConst r = obj["rx_color"], t = obj["tx_color"], sc = obj["scale"];
+    if (!r.isNull()) {
+      if (!r.is<const char*>()) return "metrics.net.rx_color: #rrggbb";
+      uint32_t rgb;
+      if (!parseHexColor(r.as<const char*>(), rgb)) return "metrics.net.rx_color: #rrggbb";
+      tmp.netRxColor = rgb;
+    }
+    if (!t.isNull()) {
+      if (!t.is<const char*>()) return "metrics.net.tx_color: #rrggbb";
+      uint32_t rgb;
+      if (!parseHexColor(t.as<const char*>(), rgb)) return "metrics.net.tx_color: #rrggbb";
+      tmp.netTxColor = rgb;
+    }
+    if (!sc.isNull()) {
+      if (!sc.is<const char*>()) return "metrics.net.scale: auto/fixed";
+      normalizeUnit(tmp.netScale, sizeof tmp.netScale, sc.as<const char*>(), NET_SCALES, 2);
+    }
+  }
+
+  metricsCfg = tmp;
+  netFixedScale = !strcmp(metricsCfg.netScale, "fixed");
+  saveMetricsConfig();
+  sendMetricsConfig();
+  return nullptr;
+}
+
 static void applyLcdBacklight() {
   int pct = sleeping ? 0 : lcdBrightness;
   if (pct < 0) pct = 0;
@@ -2718,6 +3687,10 @@ static void loadUiConfig() {
   encCfg.volumeStep = uiPrefs.getUChar("e_vstep", 2);
   encCfg.volumeAccel = uiPrefs.getBool("e_accl", true);
   encCfg.invertRotation = uiPrefs.getBool("e_inv", false);
+  compEncoder = uiPrefs.getBool("c_enc", true);
+  compDisplay = uiPrefs.getBool("c_dsp", true);
+  compLightBack = uiPrefs.getBool("c_lb", true);
+  compLightTop = uiPrefs.getBool("c_lt", true);
   uiPrefs.end();
 
   sourceId[sizeof sourceId - 1] = 0;
@@ -2770,6 +3743,10 @@ static void saveUiConfig() {
   uiPrefs.putUChar("e_vstep", encCfg.volumeStep);
   uiPrefs.putBool("e_accl", encCfg.volumeAccel);
   uiPrefs.putBool("e_inv", encCfg.invertRotation);
+  uiPrefs.putBool("c_enc", compEncoder);
+  uiPrefs.putBool("c_dsp", compDisplay);
+  uiPrefs.putBool("c_lb", compLightBack);
+  uiPrefs.putBool("c_lt", compLightTop);
   uiPrefs.end();
 }
 
@@ -2859,6 +3836,20 @@ static const char* applyConfig(JsonVariantConst d) {
       encCfg.invertRotation = ir.as<bool>();
     }
 
+    saveUiConfig();
+    return nullptr;
+  }
+  if (!strcmp(key, "metrics.config")) {
+    return applyMetricsConfig(v);
+  }
+  if (!strcmp(key, "comp.encoder") || !strcmp(key, "comp.display") ||
+      !strcmp(key, "comp.light_back") || !strcmp(key, "comp.light_top")) {
+    if (!v.is<bool>()) return "comp.*: bool";
+    const bool on = v.as<bool>();
+    if (!strcmp(key, "comp.encoder")) compEncoder = on;
+    else if (!strcmp(key, "comp.display")) compDisplay = on;
+    else if (!strcmp(key, "comp.light_back")) compLightBack = on;
+    else compLightTop = on;
     saveUiConfig();
     return nullptr;
   }
@@ -2973,7 +3964,7 @@ static const char* applyConfig(JsonVariantConst d) {
     lightsDirty = true;
     return nullptr;
   }
-  return "config: поддержаны sleep_after_s, lcd_brightness, transition_ms, enc.config и ambi.config";
+  return "unknown_key: поддержаны sleep_after_s, lcd_brightness, transition_ms, enc.config, ambi.config, metrics.config и comp.*";
 }
 
 static void wakeBoard(uint32_t now, const char* why) {
@@ -3034,6 +4025,7 @@ void setup() {
                 (unsigned)CPU_MHZ, (unsigned)TFT_SPI_HZ);
 
   loadUiConfig();
+  loadMetricsConfig();
   loadAmbiConfig();
   lastActivityMs = millis();
   ledcSetup(0, 5000, 8);
@@ -3164,8 +4156,14 @@ void loop() {
         drawLabels();
       }
       drawStatus(now);
-      drawMetrics();
     }
+  }
+
+  // страница «Плата» в открытом меню обновляется сама (температура, uptime, heap)
+  static uint32_t lastBoardMenu = 0;
+  if (menuOpen && menuPage == MenuPage::Board && now - lastBoardMenu >= 500) {
+    lastBoardMenu = now;
+    drawMenuLive();
   }
 
   delay(1);  // отдаём время idle-задаче: CPU уходит в WFI, нагрев заметно падает
