@@ -10,7 +10,7 @@
 | `inakenti-local` | всё на одной плате (ленты прямо на кеше), как было |
 | `inakenti-leds` | плата-лент: только она держит обе ленты и UDP |
 
-Сборка и заливка любой из них — `pio run -e <env> -t upload`. Разделение плат описано в [`../docs/tz/boards.md`](../docs/tz/boards.md), провода — в [`../docs/pinout.md`](../docs/pinout.md), раздел «Две платы».
+Сборка и заливка любой из них — `pio run -e <env> -t upload`. Разделение плат описано в [`../docs/boards.md`](../docs/boards.md), провода — в [`../docs/pinout.md`](../docs/pinout.md), раздел «Две платы».
 
 ## Запуск
 
