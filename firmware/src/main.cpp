@@ -39,7 +39,7 @@
 
 using namespace inak;
 
-#define FW_VERSION "0.12.0"
+#define FW_VERSION "0.13.0"
 #define PROTO_VERSION 1
 #define PC_TIMEOUT_MS 5000
 
@@ -148,9 +148,12 @@ using namespace inak;
 
 Adafruit_ST7789 tft(&SPI, TFT_CS, TFT_DC, TFT_RST);
 constexpr int SCR_W = 320, SCR_H = 240;
-constexpr int SCRATCH_H = 48;     // выше самого высокого блока (крупный заголовок трека, 40)
+constexpr int SCRATCH_H = 64;     // выше самого высокого блока (заголовок/иконка/полоса редактора)
+constexpr int GLYPH_W = 72, GLYPH_H = 72, GLYPH_PAD = 4;  // 1-битный буфер одной глифы для масштабирования
 GFXcanvas16 scratch(SCR_W, SCRATCH_H);  // один буфер на любой текстовый блок, 17 КБ
+GFXcanvas1 glyphCanvas(GLYPH_W, GLYPH_H);
 U8G2_FOR_ADAFRUIT_GFX u8g2;
+U8G2_FOR_ADAFRUIT_GFX glyphU8g;
 WebSocketsServer ws(80);
 ESP32Encoder enc;
 #ifndef LEDS_REMOTE
@@ -208,6 +211,37 @@ static uint16_t loadColor(float p) {
   if (p < 100) return mix(P_YELLOW, P_RED, (int)((p - 60) * 255 / 40));
   return P_RED;
 }
+
+// ---------------------------------------------------------------- экран: раскладка из webui
+constexpr int SCR_CFG_MAX = 20;
+constexpr int SCR_STR_MAX = 72;
+constexpr uint16_t SCR_MAGIC = 0x5343;
+constexpr uint8_t SCR_VERSION = 2;
+enum ScreenElType : uint8_t { SE_BOX = 0, SE_LINE, SE_TEXT, SE_BAR, SE_ICON };
+enum ScreenFontFamily : uint8_t { FF_SANS = 0, FF_MONO, FF_SERIF };
+
+struct ScreenEl {
+  uint8_t type = SE_BOX;
+  int16_t x = 0, y = 0, w = 0, h = 0;
+  uint32_t c = 0x3c3836, c2 = 0x3c3836, b = 0xebdbb2, rail = 0x45403d;
+  uint8_t family = FF_SANS, align = 0, radius = 0;
+  uint8_t fontSize = 14;
+  uint16_t fontWeight = 400;
+  int8_t letterSpacing = 0;
+  bool italic = false, marquee = false, knob = false;
+  char s[SCR_STR_MAX] = "";
+};
+
+struct ScreenCfg {
+  uint16_t magic = SCR_MAGIC;
+  uint8_t version = SCR_VERSION;
+  uint8_t count = 0;
+  uint32_t bg = 0x282828;
+  char tmpl[16] = "default";
+  ScreenEl els[SCR_CFG_MAX];
+};
+ScreenCfg screenCfg;
+static size_t formatScreenConfigJson(char* buf, size_t cap);
 
 // ---------------------------------------------------------------- состояние
 enum class Role : uint8_t { None, Agent, Web };
@@ -469,14 +503,15 @@ static int capInset(int d, int r) {
 
 // Скруглённая полоса с горизонтальным градиентом c1→c2 (по всей длине рельсы, заливка её «открывает»).
 // knob: белая ручка на конце заливки (для прогресса трека). bg: цвет карточки под полосой.
-static void drawBar(int x, int y, int w, int h, int fillPx, uint16_t c1, uint16_t c2, uint16_t bg, bool knob = false) {
+static void drawBar(int x, int y, int w, int h, int fillPx, uint16_t c1, uint16_t c2, uint16_t bg,
+                    bool knob = false, uint16_t rail = P_TRACK) {
   const int pad = knob ? 3 : 0;
   int bh = h + 2 * pad;
   if (bh > SCRATCH_H) bh = SCRATCH_H;
   if (w > SCR_W) w = SCR_W;
   const int r = h / 2;
   scratch.fillRect(0, 0, w, bh, bg);
-  scratch.fillRoundRect(0, pad, w, h, r, P_TRACK);
+  scratch.fillRoundRect(0, pad, w, h, r, rail);
   if (fillPx > w) fillPx = w;
   for (int i = 0; i < fillPx; i++) {
     int d = i < fillPx - 1 - i ? i : fillPx - 1 - i;
@@ -510,16 +545,17 @@ struct Marquee {
     nextStep = now + 1500;
     dirty = true;
   }
-  void tick(int x, int y, int w, int h, const uint8_t* font, uint16_t fg, uint32_t now) {
+  void tick(int x, int y, int w, int h, const uint8_t* font, uint16_t fg, uint32_t now,
+            uint16_t bg = P_PANEL) {
     if (tw < 0) tw = textWidth(text, font);
     if (tw <= w) {
-      if (dirty) drawText(x, y, w, h, text, font, fg, P_PANEL);
+      if (dirty) drawText(x, y, w, h, text, font, fg, bg);
       dirty = false;
       return;
     }
     const int GAP = 40;
     if (dirty || now >= nextStep) {
-      drawText(x, y, w, h, text, font, fg, P_PANEL, 0, -off, -off + tw + GAP);
+      drawText(x, y, w, h, text, font, fg, bg, 0, -off, -off + tw + GAP);
       if (dirty) dirty = false;
       else {
         off += 3;  // реже перерисовка, та же скорость
@@ -857,14 +893,569 @@ static void metricDetailText(uint8_t id, char* out, size_t cap) {
 }
 
 
+// ---------------------------------------------------------------- кастомный экран
+// Атлас доступных кириллических шрифтов U8g2 фиксированный, поэтому размер задаётся
+// масштабированием ближайшей базовой гарнитуры, а толщина/курсив — синтетически при выводе.
+static const uint8_t* screenBaseFont(uint8_t family, uint8_t size) {
+  if (family == FF_MONO) {
+    if (size <= 9) return u8g2_font_6x12_t_cyrillic;
+    if (size <= 12) return u8g2_font_7x13_t_cyrillic;
+    if (size <= 14) return u8g2_font_8x13_t_cyrillic;
+    if (size <= 18) return u8g2_font_9x15_t_cyrillic;
+    return u8g2_font_10x20_t_cyrillic;
+  }
+  if (family == FF_SERIF) return u8g2_font_cu12_t_cyrillic;
+  if (size <= 12) return u8g2_font_6x13_t_cyrillic;
+  if (size <= 14) return u8g2_font_8x13_t_cyrillic;
+  if (size <= 17) return u8g2_font_9x15_t_cyrillic;
+  if (size <= 21) return u8g2_font_10x20_t_cyrillic;
+  if (size <= 25) return u8g2_font_inr24_t_cyrillic;
+  if (size <= 28) return u8g2_font_inr27_t_cyrillic;
+  if (size <= 31) return u8g2_font_inr30_t_cyrillic;
+  if (size <= 35) return u8g2_font_inr33_t_cyrillic;
+  if (size <= 40) return u8g2_font_inr38_t_cyrillic;
+  if (size <= 44) return u8g2_font_inr42_t_cyrillic;
+  if (size <= 47) return u8g2_font_inr46_t_cyrillic;
+  if (size <= 51) return u8g2_font_inr49_t_cyrillic;
+  return u8g2_font_inr53_t_cyrillic;
+}
+
+struct ScreenTextStyle {
+  int asc = 0, desc = 0, natH = 1;
+  float scale = 1.0f;
+  int bold = 0, spacing = 0;
+  bool italic = false;
+};
+
+static uint32_t nextUtf8(const char*& p) {
+  uint8_t c = (uint8_t)*p++;
+  if (c < 0x80) return c;
+  int n = 0;
+  uint32_t cp = 0;
+  if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; n = 1; }
+  else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; n = 2; }
+  else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; n = 3; }
+  else return '?';
+  while (n--) {
+    uint8_t b = (uint8_t)*p;
+    if ((b & 0xC0) != 0x80) break;
+    p++;
+    cp = (cp << 6) | (b & 0x3F);
+  }
+  return cp ? cp : '?';
+}
+
+static void screenPrepTextStyle(const ScreenEl& e, ScreenTextStyle& st) {
+  glyphU8g.begin(glyphCanvas);
+  glyphU8g.setFontMode(1);
+  glyphU8g.setFontDirection(0);
+  glyphU8g.setForegroundColor(1);
+  glyphU8g.setBackgroundColor(0);
+  glyphU8g.setFont(screenBaseFont(e.family, e.fontSize));
+  glyphU8g.setFontMode(1);
+  st.asc = glyphU8g.getFontAscent();
+  st.desc = glyphU8g.getFontDescent();
+  st.natH = st.asc - st.desc;
+  if (st.natH < 1) st.natH = 1;
+  st.scale = (float)e.fontSize / (float)st.natH;
+  st.bold = 0;
+  if (e.fontWeight > 400) {
+    float extra = (float)(e.fontWeight - 400) / 200.0f;
+    st.bold = (int)(extra * (float)e.fontSize / 22.0f + 0.5f);
+    if (st.bold < 1) st.bold = 1;
+    if (st.bold > 3) st.bold = 3;
+  }
+  st.italic = e.italic;
+  st.spacing = e.letterSpacing;
+}
+
+static int screenStyledWidth(const char* s, const ScreenTextStyle& st) {
+  u8g2_font_t* fu = &glyphU8g.u8g2;
+  float w = 0;
+  int count = 0, lastDx = 0, lastGw = 0, lastXo = 0;
+  const char* p = s;
+  while (*p) {
+    uint32_t cp = nextUtf8(p);
+    int dx = u8g2_GetGlyphWidth(fu, (uint16_t)cp);
+    int gw = fu->font_decode.glyph_width;
+    int xo = fu->glyph_x_offset;
+    if (count) w += (float)st.spacing;
+    w += (float)dx * st.scale;
+    lastDx = dx; lastGw = gw; lastXo = xo;
+    count++;
+  }
+  if (count && lastDx) {
+    w -= (float)lastDx * st.scale;
+    w += (float)(lastGw + lastXo) * st.scale;
+  }
+  if (w < 0) w = 0;
+  return (int)roundf(w);
+}
+
+static void screenDrawStyledLine(const char* s, const ScreenTextStyle& st, float penX, int baseY,
+                                 uint16_t fg, int clipW, int clipH) {
+  if (!*s) return;
+  uint8_t* gb = glyphCanvas.getBuffer();
+  if (!gb) return;
+  const int gstride = (GLYPH_W + 7) / 8;
+  const size_t gbytes = (size_t)gstride * GLYPH_H;
+  uint16_t* sb = scratch.getBuffer();
+  const char* p = s;
+  while (*p) {
+    uint32_t cp = nextUtf8(p);
+    memset(gb, 0, gbytes);
+    int dx = glyphU8g.drawGlyph(GLYPH_PAD, GLYPH_PAD + st.asc, (uint16_t)cp);
+    for (int sy = 0; sy < GLYPH_H; sy++) {
+      const uint8_t* row = gb + sy * gstride;
+      bool any = false;
+      for (int bx = 0; bx < gstride; bx++) if (row[bx]) { any = true; break; }
+      if (!any) continue;
+      int oy = sy - (GLYPH_PAD + st.asc);
+      float tyf = (float)baseY + (float)oy * st.scale;
+      int ty0 = (int)floorf(tyf);
+      int ty1 = (int)ceilf(tyf + st.scale) - 1;
+      if (ty1 < ty0) ty1 = ty0;
+      if (ty1 < 0 || ty0 >= clipH) continue;
+      if (ty0 < 0) ty0 = 0;
+      if (ty1 >= clipH) ty1 = clipH - 1;
+      for (int bx = 0; bx < gstride; bx++) {
+        uint8_t byte = row[bx];
+        if (!byte) continue;
+        for (int bit = 0; bit < 8; bit++) {
+          if (!(byte & (0x80 >> bit))) continue;
+          int sx = bx * 8 + bit;
+          if (sx >= GLYPH_W) break;
+          int ox = sx - GLYPH_PAD;
+          float txf = penX + (float)ox * st.scale;
+          int tx0 = (int)floorf(txf);
+          int tx1 = (int)ceilf(txf + st.scale) - 1;
+          if (tx1 < tx0) tx1 = tx0;
+          tx1 += st.bold;
+          if (tx1 < 0 || tx0 >= clipW) continue;
+          if (tx0 < 0) tx0 = 0;
+          if (tx1 >= clipW) tx1 = clipW - 1;
+          for (int ty = ty0; ty <= ty1; ty++) {
+            int ishift = st.italic ? (int)roundf((float)(baseY - ty) * 0.22f) : 0;
+            int xa = tx0 + ishift, xb = tx1 + ishift;
+            if (xb < 0 || xa >= clipW) continue;
+            if (xa < 0) xa = 0;
+            if (xb >= clipW) xb = clipW - 1;
+            uint16_t* drow = sb + ty * SCR_W;
+            for (int tx = xa; tx <= xb; tx++) drow[tx] = fg;
+          }
+        }
+      }
+    }
+    penX += (float)dx * st.scale + (float)st.spacing;
+  }
+}
+
+static void screenDrawStyledText(int x, int y, int w, int h, const ScreenEl& e, const char* s,
+                                 uint16_t fg, uint16_t bg, int align = 0,
+                                 int dx = 0, int dx2 = NO2) {
+  if (h > SCRATCH_H) h = SCRATCH_H;
+  if (w > SCR_W) w = SCR_W;
+  if (w < 1 || h < 1) return;
+  scratch.fillRect(0, 0, w, h, bg);
+  ScreenTextStyle st;
+  screenPrepTextStyle(e, st);
+  int tw = screenStyledWidth(s, st);
+  int lineH = (int)roundf((float)st.natH * st.scale);
+  int baseY = (h - lineH) / 2 + (int)roundf((float)st.asc * st.scale);
+  int px = align == 1 ? w - tw : align == 2 ? (w - tw) / 2 : 0;
+  screenDrawStyledLine(s, st, (float)(px + dx), baseY, fg, w, h);
+  if (dx2 != NO2) screenDrawStyledLine(s, st, (float)(px + dx2), baseY, fg, w, h);
+  pushScratch(x, y, w, h);
+}
+
+static const char* screenModeLabel(LightMode m) {
+  switch (m) {
+    case LightMode::Off: return "Выкл";
+    case LightMode::Color: return "Цвет";
+    case LightMode::Rainbow: return "Радуга";
+    case LightMode::Chase: return "Бег";
+    case LightMode::Breathe: return "Дыхание";
+    case LightMode::Desk: return "Desk";
+    case LightMode::Ambilight: return "Ambient";
+    default: return "--";
+  }
+}
+
+static const char* screenSourceLabel() {
+  for (int i = 0; i < sourceCount; i++)
+    if (!strcmp(sources[i].id, sourceId)) return sources[i].label;
+  return sourceId[0] ? sourceId : "--";
+}
+
+static void screenTrackPos(uint32_t now, uint32_t& pos) {
+  pos = track.pos_ms;
+  if (track.status == Status::Playing) pos += now - track.rx_ms;
+  if (track.len_ms && pos > track.len_ms) pos = track.len_ms;
+}
+
+static void screenFieldValue(const char* key, char* out, size_t cap, uint32_t now) {
+  if (!cap) return;
+  out[0] = 0;
+  auto numOut = [&](bool ok, float v, const char* fmt, const char* suffix = "") {
+    if (!ok || isnan(v)) snprintf(out, cap, "--");
+    else {
+      char tmp[40];
+      snprintf(tmp, sizeof tmp, fmt, v);
+      snprintf(out, cap, "%s%s", tmp, suffix);
+    }
+  };
+
+  if (!strcmp(key, "track.title")) {
+    if (track.valid && (track.title[0] || track.artist[0])) copyStr(out, cap, track.title[0] ? track.title : "Без названия");
+    else if (track.valid) copyStr(out, cap, "Ничего не играет");
+    else copyStr(out, cap, "Ожидание данных от ПК");
+  } else if (!strcmp(key, "track.artist")) {
+    copyStr(out, cap, track.artist);
+  } else if (!strcmp(key, "track.album")) {
+    copyStr(out, cap, track.album);
+  } else if (!strcmp(key, "track.pos")) {
+    uint32_t pos; screenTrackPos(now, pos);
+    char t[16]; fmtTime(t, sizeof t, pos); copyStr(out, cap, t);
+  } else if (!strcmp(key, "track.len")) {
+    char t[16]; fmtTime(t, sizeof t, track.len_ms); copyStr(out, cap, t);
+  } else if (!strcmp(key, "track.time")) {
+    if (!track.valid) { out[0] = 0; return; }
+    uint32_t pos; screenTrackPos(now, pos);
+    char a[16], b[16]; fmtTime(a, sizeof a, pos); fmtTime(b, sizeof b, track.len_ms);
+    snprintf(out, cap, "%s / %s", a, b);
+  } else if (!strcmp(key, "track.status")) {
+    copyStr(out, cap, !track.valid ? "--" : track.status == Status::Playing ? "играет"
+                    : track.status == Status::Paused ? "пауза" : "стоп");
+  } else if (!strcmp(key, "track.liked")) {
+    copyStr(out, cap, track.liked < 0 ? "--" : track.liked ? "да" : "нет");
+  } else if (!strcmp(key, "track.progress")) {
+    if (!track.valid || !track.len_ms) copyStr(out, cap, "--");
+    else { uint32_t pos; screenTrackPos(now, pos); snprintf(out, cap, "%.0f%%", 100.0f * pos / track.len_ms); }
+  } else if (!strcmp(key, "source.label")) {
+    copyStr(out, cap, screenSourceLabel());
+  } else if (!strcmp(key, "device.name")) {
+    copyStr(out, cap, "inakenti");
+  } else if (!strcmp(key, "device.ip")) {
+    if (WiFi.status() == WL_CONNECTED) snprintf(out, cap, "%s", WiFi.localIP().toString().c_str());
+    else out[0] = 0;
+  } else if (!strcmp(key, "pc.status")) {
+    if (WiFi.status() != WL_CONNECTED) snprintf(out, cap, "Wi-Fi: ожидание");
+    else if (pcOnline) snprintf(out, cap, "%s", pcIdle ? "ПК: простой" : "ПК: онлайн");
+    else if (everOnline) snprintf(out, cap, "ПК: оффлайн %uс", (unsigned)((now - lastAgentMs) / 1000));
+    else snprintf(out, cap, "ПК: нет связи");
+  } else if (!strcmp(key, "pc.online")) {
+    copyStr(out, cap, pcOnline ? (pcIdle ? "простой" : "онлайн") : "оффлайн");
+  } else if (!strcmp(key, "scene")) {
+    copyStr(out, cap, scene == Scene::Desk ? "Desk" : scene == Scene::AllOff ? "Всё выкл" : "Обычно");
+  } else if (!strcmp(key, "light.back")) {
+    copyStr(out, cap, screenModeLabel(lights.back.mode));
+  } else if (!strcmp(key, "light.top")) {
+    copyStr(out, cap, screenModeLabel(lights.top.mode));
+  } else if (!strcmp(key, "volume.pct")) {
+    if (!volume.valid) copyStr(out, cap, "--"); else snprintf(out, cap, "%d", volume.pct);
+  } else if (!strcmp(key, "volume.text")) {
+    if (!volume.valid) copyStr(out, cap, "--");
+    else if (volume.muted) copyStr(out, cap, "MUTE");
+    else snprintf(out, cap, "%d%%", volume.pct);
+  } else if (!strcmp(key, "volume.muted")) {
+    copyStr(out, cap, volume.valid ? (volume.muted ? "да" : "нет") : "--");
+  } else if (!strcmp(key, "track.playing")) {
+    copyStr(out, cap, track.valid ? (track.status == Status::Playing ? "да" : "нет") : "--");
+  } else if (!strcmp(key, "metrics.cpu.pct")) {
+    numOut(!isnan(metrics.cpu_pct), metrics.cpu_pct, "%.0f", "%");
+  } else if (!strcmp(key, "metrics.cpu.temp")) {
+    if (isnan(metrics.cpu_temp)) copyStr(out, cap, "--"); else fmtTemp(out, cap, metrics.cpu_temp);
+  } else if (!strcmp(key, "metrics.cpu.cores")) {
+    snprintf(out, cap, "%d", metrics.cpu_cores >= 0 ? metrics.cpu_cores : 0);
+    if (metrics.cpu_cores < 0) copyStr(out, cap, "--");
+  } else if (!strcmp(key, "metrics.cpu.turbo")) {
+    if (metrics.cpu_turbo < 0 || metrics.cpu_cores < 0) copyStr(out, cap, "--");
+    else snprintf(out, cap, "%d/%d", metrics.cpu_turbo, metrics.cpu_cores);
+  } else if (!strcmp(key, "metrics.cpu.freq")) {
+    if (isnan(metrics.cpu_freq_mhz)) copyStr(out, cap, "--"); else fmtFreq(out, cap, metrics.cpu_freq_mhz);
+  } else if (!strcmp(key, "metrics.ram.pct")) {
+    numOut(!isnan(metrics.ram_pct), metrics.ram_pct, "%.0f", "%");
+  } else if (!strcmp(key, "metrics.ram.used")) {
+    if (isnan(metrics.ram_used_mb)) copyStr(out, cap, "--"); else fmtMem(out, cap, metrics.ram_used_mb);
+  } else if (!strcmp(key, "metrics.ram.total")) {
+    if (isnan(metrics.ram_total_mb)) copyStr(out, cap, "--"); else fmtMem(out, cap, metrics.ram_total_mb);
+  } else if (!strcmp(key, "metrics.ram.free")) {
+    if (isnan(metrics.ram_free_mb)) copyStr(out, cap, "--"); else fmtMem(out, cap, metrics.ram_free_mb);
+  } else if (!strcmp(key, "metrics.gpu.pct")) {
+    numOut(!isnan(metrics.gpu_pct), metrics.gpu_pct, "%.0f", "%");
+  } else if (!strcmp(key, "metrics.gpu.temp")) {
+    if (isnan(metrics.gpu_temp)) copyStr(out, cap, "--"); else fmtTemp(out, cap, metrics.gpu_temp);
+  } else if (!strcmp(key, "metrics.gpu.w")) {
+    numOut(!isnan(metrics.gpu_w), metrics.gpu_w, "%.0f", "W");
+  } else if (!strcmp(key, "metrics.gpu.vram_pct")) {
+    numOut(!isnan(metrics.gpu_vram_pct), metrics.gpu_vram_pct, "%.0f", "%");
+  } else if (!strcmp(key, "metrics.gpu.vram_used")) {
+    if (isnan(metrics.gpu_vram_used_mb)) copyStr(out, cap, "--"); else fmtMem(out, cap, metrics.gpu_vram_used_mb);
+  } else if (!strcmp(key, "metrics.gpu.vram_total")) {
+    if (isnan(metrics.gpu_vram_total_mb)) copyStr(out, cap, "--"); else fmtMem(out, cap, metrics.gpu_vram_total_mb);
+  } else if (!strcmp(key, "metrics.swap.pct")) {
+    numOut(!isnan(metrics.swap_pct), metrics.swap_pct, "%.0f", "%");
+  } else if (!strcmp(key, "metrics.swap.used")) {
+    if (isnan(metrics.swap_used_mb)) copyStr(out, cap, "--"); else fmtMem(out, cap, metrics.swap_used_mb);
+  } else if (!strcmp(key, "metrics.swap.total")) {
+    if (isnan(metrics.swap_total_mb)) copyStr(out, cap, "--"); else fmtMem(out, cap, metrics.swap_total_mb);
+  } else if (!strcmp(key, "metrics.disk.pct")) {
+    numOut(!isnan(metrics.disk_pct), metrics.disk_pct, "%.0f", "%");
+  } else if (!strcmp(key, "metrics.disk.used")) {
+    if (isnan(metrics.disk_used_gb)) copyStr(out, cap, "--"); else snprintf(out, cap, "%.0f ГБ", metrics.disk_used_gb);
+  } else if (!strcmp(key, "metrics.disk.total")) {
+    if (isnan(metrics.disk_total_gb)) copyStr(out, cap, "--"); else snprintf(out, cap, "%.0f ГБ", metrics.disk_total_gb);
+  } else if (!strcmp(key, "metrics.disk.read")) {
+    numOut(!isnan(metrics.disk_read_mb_s), metrics.disk_read_mb_s, "%.1f", " МБ/с");
+  } else if (!strcmp(key, "metrics.disk.write")) {
+    numOut(!isnan(metrics.disk_write_mb_s), metrics.disk_write_mb_s, "%.1f", " МБ/с");
+  } else if (!strcmp(key, "metrics.zram.pct")) {
+    numOut(!isnan(metrics.zram_pct), metrics.zram_pct, "%.0f", "%");
+  } else if (!strcmp(key, "metrics.zram.used")) {
+    if (isnan(metrics.zram_used_mb)) copyStr(out, cap, "--"); else fmtMem(out, cap, metrics.zram_used_mb);
+  } else if (!strcmp(key, "metrics.zram.total")) {
+    if (isnan(metrics.zram_total_mb)) copyStr(out, cap, "--"); else fmtMem(out, cap, metrics.zram_total_mb);
+  } else if (!strcmp(key, "metrics.net.rx")) {
+    if (isnan(metrics.net_rx_bps)) copyStr(out, cap, "--"); else fmtRate(out, cap, metrics.net_rx_bps);
+  } else if (!strcmp(key, "metrics.net.tx")) {
+    if (isnan(metrics.net_tx_bps)) copyStr(out, cap, "--"); else fmtRate(out, cap, metrics.net_tx_bps);
+  } else if (!strcmp(key, "metrics.net.iface")) {
+    copyStr(out, cap, metrics.net_iface[0] ? metrics.net_iface : "--");
+  } else if (!strcmp(key, "metrics.net.up")) {
+    copyStr(out, cap, metrics.net_valid ? (metrics.net_up ? "подключено" : "нет линка") : "--");
+  } else if (!strcmp(key, "metrics.net.speed")) {
+    if (metrics.net_speed_mbps > 0) snprintf(out, cap, "%d Мбит/с", metrics.net_speed_mbps);
+    else copyStr(out, cap, "--");
+  } else if (!strcmp(key, "board.temp")) {
+    if (isnan(boardTempC())) copyStr(out, cap, "--"); else fmtTemp(out, cap, boardTempC());
+  } else if (!strcmp(key, "board.uptime")) {
+    fmtUptime(out, cap, millis() / 1000);
+  } else if (!strcmp(key, "board.heap")) {
+    snprintf(out, cap, "%u/%uK", (unsigned)(ESP.getFreeHeap() / 1024), (unsigned)(ESP.getMinFreeHeap() / 1024));
+  } else if (!strcmp(key, "board.rssi")) {
+    if (WiFi.status() == WL_CONNECTED) snprintf(out, cap, "%d dBm", (int)WiFi.RSSI());
+    else copyStr(out, cap, "--");
+  } else if (!strcmp(key, "board.fw")) {
+    copyStr(out, cap, FW_VERSION);
+  } else if (!strcmp(key, "board.ip")) {
+    if (WiFi.status() == WL_CONNECTED) snprintf(out, cap, "%s", WiFi.localIP().toString().c_str());
+    else out[0] = 0;
+  } else {
+    copyStr(out, cap, "?");
+  }
+}
+
+static void screenAppend(char* out, size_t cap, size_t& n, const char* s) {
+  while (s && *s && n + 1 < cap) out[n++] = *s++;
+  out[n] = 0;
+}
+
+static void screenFormatTemplate(const char* templ, char* out, size_t cap, uint32_t now) {
+  if (!cap) return;
+  out[0] = 0;
+  size_t n = 0;
+  const char* p = templ ? templ : "";
+  while (*p && n + 1 < cap) {
+    if (*p == '{') {
+      const char* e = strchr(p + 1, '}');
+      if (e) {
+        char key[40], val[120];
+        size_t kl = (size_t)(e - p - 1);
+        if (kl >= sizeof key) kl = sizeof key - 1;
+        memcpy(key, p + 1, kl); key[kl] = 0;
+        screenFieldValue(key, val, sizeof val, now);
+        screenAppend(out, cap, n, val);
+        p = e + 1;
+        continue;
+      }
+    }
+    out[n++] = *p++;
+    out[n] = 0;
+  }
+}
+
+static float screenBarValue(const char* key, uint32_t now) {
+  if (!key) return NAN;
+  // На случай, если в поле пришло {key}
+  char k[40];
+  size_t n = 0;
+  for (const char* p = key; *p && n + 1 < sizeof k; p++) if (*p != '{' && *p != '}') k[n++] = *p;
+  k[n] = 0;
+  if (!strcmp(k, "track.progress")) {
+    if (!track.valid || !track.len_ms) return NAN;
+    uint32_t pos; screenTrackPos(now, pos);
+    return 100.0f * (float)pos / (float)track.len_ms;
+  }
+  if (!strcmp(k, "volume.pct")) return volume.valid ? (float)volume.pct : NAN;
+  if (!strcmp(k, "metrics.cpu.pct")) return metrics.cpu_pct;
+  if (!strcmp(k, "metrics.ram.pct")) return metrics.ram_pct;
+  if (!strcmp(k, "metrics.gpu.pct")) return metrics.gpu_pct;
+  if (!strcmp(k, "metrics.gpu.vram_pct")) return metrics.gpu_vram_pct;
+  if (!strcmp(k, "metrics.swap.pct")) return metrics.swap_pct;
+  if (!strcmp(k, "metrics.disk.pct")) return metrics.disk_pct;
+  if (!strcmp(k, "metrics.zram.pct")) return metrics.zram_pct;
+  return NAN;
+}
+
+static int screenIconState(const char* key, uint32_t now) {
+  (void)now;
+  if (!key) return 0;
+  if (!strcmp(key, "track.status")) return !track.valid ? 0 : (int)track.status + 1;
+  if (!strcmp(key, "track.liked")) return track.liked == 1 ? 1 : 0;
+  if (!strcmp(key, "pc.online")) {
+    if (WiFi.status() != WL_CONNECTED) return 0;
+    if (pcOnline) return pcIdle ? 2 : 1;
+    return everOnline ? 3 : 0;
+  }
+  if (!strcmp(key, "volume.muted")) return volume.muted ? 1 : 0;
+  if (!strcmp(key, "light.back")) return lights.back.mode != LightMode::Off ? 1 : 0;
+  if (!strcmp(key, "light.top")) return lights.top.mode != LightMode::Off ? 1 : 0;
+  if (!strcmp(key, "track.playing")) return track.valid && track.status == Status::Playing ? 1 : 0;
+  return 0;
+}
+
+static char screenTextLast[SCR_CFG_MAX][128];
+static bool screenTextValid[SCR_CFG_MAX];
+static Marquee screenMq[SCR_CFG_MAX];
+static int screenBarLast[SCR_CFG_MAX];
+static int screenIconLast[SCR_CFG_MAX];
+
+static void screenResetCaches() {
+  for (int i = 0; i < SCR_CFG_MAX; i++) {
+    screenTextLast[i][0] = 0;
+    screenTextValid[i] = false;
+    screenMq[i].text[0] = 0;
+    screenMq[i].off = 0;
+    screenMq[i].tw = -1;
+    screenMq[i].dirty = true;
+    screenBarLast[i] = -999;
+    screenIconLast[i] = -999;
+  }
+}
+
+static void screenDrawIcon(const ScreenEl& e, int st) {
+  const int w = e.w, h = e.h;
+  const uint16_t bg = color565(e.b), c = color565(e.c);
+  scratch.fillRect(0, 0, w, h, bg);
+  if (st) {
+    if (!strcmp(e.s, "track.status")) {
+      const int p = (w < h ? w : h) / 8;
+      if (st == 2) {
+        scratch.fillTriangle(p, p, p, h - p, w - p, h / 2, c);
+      } else if (st == 3) {
+        int bw = w / 3;
+        if (bw < 2) bw = 2;
+        scratch.fillRect(p + bw / 3, p, bw, h - 2 * p, c);
+        scratch.fillRect(w - p - bw - bw / 3, p, bw, h - 2 * p, c);
+      } else {
+        scratch.fillRect(p + 2, p + 2, w - 2 * p - 4, h - 2 * p - 4, c);
+      }
+    } else if (!strcmp(e.s, "track.liked")) {
+      int r = w / 4; if (r < 1) r = 1;
+      int cy = h / 3;
+      scratch.fillCircle(w / 4, cy, r, c);
+      scratch.fillCircle(3 * w / 4, cy, r, c);
+      scratch.fillTriangle(w / 8, h / 2, w - w / 8, h / 2, w / 2, h - 1, c);
+    } else {
+      int r = (w < h ? w : h) / 2 - 1;
+      if (r < 1) r = 1;
+      scratch.fillCircle(w / 2, h / 2, r, c);
+    }
+  }
+  pushScratch(e.x, e.y, w, h);
+}
+
+static void customDrawStatic() {
+  tft.fillScreen(color565(screenCfg.bg));
+  for (uint8_t i = 0; i < screenCfg.count; i++) {
+    const ScreenEl& e = screenCfg.els[i];
+    if (e.type == SE_BOX) {
+      const uint16_t c = color565(e.c);
+      if (e.radius > 0) tft.fillRoundRect(e.x, e.y, e.w, e.h, e.radius, c);
+      else tft.fillRect(e.x, e.y, e.w, e.h, c);
+    } else if (e.type == SE_LINE) {
+      const uint16_t c1 = color565(e.c), c2 = color565(e.c2);
+      if (e.w >= e.h) {
+        for (int x = 0; x < e.w; x++)
+          tft.drawFastVLine(e.x + x, e.y, e.h, mix(c1, c2, e.w > 1 ? x * 255 / (e.w - 1) : 0));
+      } else {
+        for (int y = 0; y < e.h; y++)
+          tft.drawFastHLine(e.x, e.y + y, e.w, mix(c1, c2, e.h > 1 ? y * 255 / (e.h - 1) : 0));
+      }
+    }
+  }
+  screenResetCaches();
+}
+
+static void screenTickMarquee(Marquee& m, const ScreenEl& e, const char* val, uint32_t now,
+                              uint16_t fg, uint16_t bg) {
+  m.set(val, now);
+  if (m.tw < 0) {
+    ScreenTextStyle st;
+    screenPrepTextStyle(e, st);
+    m.tw = screenStyledWidth(val, st);
+  }
+  if (m.tw <= e.w) {
+    if (m.dirty) screenDrawStyledText(e.x, e.y, e.w, e.h, e, val, fg, bg, e.align);
+    m.dirty = false;
+    return;
+  }
+  const int GAP = 40;
+  if (m.dirty || now >= m.nextStep) {
+    screenDrawStyledText(e.x, e.y, e.w, e.h, e, val, fg, bg, 0, -m.off, -m.off + m.tw + GAP);
+    if (m.dirty) m.dirty = false;
+    else {
+      m.off += 3;
+      if (m.off >= m.tw + GAP) {
+        m.off = 0;
+        m.nextStep = now + 1500;
+      } else m.nextStep = now + 45;
+    }
+  }
+}
+
+static void customDrawDynamic(uint32_t now) {
+  for (uint8_t i = 0; i < screenCfg.count; i++) {
+    const ScreenEl& e = screenCfg.els[i];
+    if (e.type == SE_TEXT) {
+      char val[128];
+      screenFormatTemplate(e.s, val, sizeof val, now);
+      const uint16_t fg = color565(e.c), bg = color565(e.b);
+      if (e.marquee) {
+        screenTickMarquee(screenMq[i], e, val, now, fg, bg);
+      } else if (!screenTextValid[i] || strcmp(screenTextLast[i], val)) {
+        screenDrawStyledText(e.x, e.y, e.w, e.h, e, val, fg, bg, e.align);
+        copyStr(screenTextLast[i], sizeof screenTextLast[i], val);
+        screenTextValid[i] = true;
+      }
+    } else if (e.type == SE_BAR) {
+      const float pct = screenBarValue(e.s, now);
+      const int px = barPx(pct, e.w);
+      if (px != screenBarLast[i]) {
+        drawBar(e.x, e.y, e.w, e.h, px, color565(e.c), color565(e.c2), color565(e.b),
+                e.knob, color565(e.rail));
+        screenBarLast[i] = px;
+      }
+    } else if (e.type == SE_ICON) {
+      const int st = screenIconState(e.s, now);
+      if (st != screenIconLast[i]) {
+        screenDrawIcon(e, st);
+        screenIconLast[i] = st;
+      }
+    }
+  }
+}
+
 // Подписи и линия под шапкой: перерисовываются при старте и для самолечения
 static void drawLabels() {
+  if (screenCfg.count) return;
   for (int x = 0; x < SCR_W; x++)
     tft.drawFastVLine(x, GRAD_Y, 2, mix(P_YELLOW, P_ORANGE, x * 255 / (SCR_W - 1)));
   drawText(X0, Y_VOL, 40, H_VOL, "VOL", u8g2_font_9x15_t_cyrillic, T_PURPLE, P_PANEL);
 }
 
 static void drawStatic() {
+  if (screenCfg.count) { customDrawStatic(); return; }
   tft.fillScreen(P_BG);
   tft.fillRect(0, 0, SCR_W, HEADER_H, P_PANEL);
   tft.fillRoundRect(CARD_X, CARD_Y, CARD_W, CARD_H, CARD_R, P_PANEL);
@@ -872,6 +1463,7 @@ static void drawStatic() {
 }
 
 static void drawStatus(uint32_t now) {
+  if (screenCfg.count) return;
   static char cName[16], cIp[24], cPc[40];
   static uint16_t cPcColor = 0;
   bool f = healStatus;
@@ -944,6 +1536,13 @@ static void drawSourceLine(uint32_t now, bool dim, bool force) {
 }
 
 static void drawPlayer(uint32_t now) {
+  if (screenCfg.count) {
+    bool force = healPlayer || healMetrics || healStatus || healLabels;
+    healPlayer = healMetrics = healStatus = healLabels = false;
+    if (force) screenResetCaches();
+    customDrawDynamic(now);
+    return;
+  }
   bool f = healPlayer;
   healPlayer = false;
   bool sf = healMetrics || f;
@@ -1616,7 +2215,9 @@ static size_t buildState(char* buf, size_t cap) {
 #endif
 
   char metricsJson[768], compJson[192], boardJson[256];
+  static char screenJson[10240];
   formatMetricsCfgJson(metricsJson, sizeof metricsJson);
+  formatScreenConfigJson(screenJson, sizeof screenJson);
   snprintf(compJson, sizeof compJson,
            "{\"encoder\":%s,\"display\":%s,\"light_back\":%s,\"light_top\":%s}",
            compEncoder ? "true" : "false", compDisplay ? "true" : "false",
@@ -1647,7 +2248,7 @@ static size_t buildState(char* buf, size_t cap) {
                   "\"bottom_pct\":%u,\"zones\":%u,\"reverse\":%s,\"fps\":%u,"
                   "\"smoothing_ms\":%u,\"gamma\":%u.%u,\"brightness\":%u,"
                   "\"black_off\":%s,\"max_width\":%u,\"preview\":%s,\"color_invert\":%s},"
-                  "\"metrics\":%s},"
+                  "\"metrics\":%s,\"screen\":%s},"
                   "\"components\":%s,\"board\":%s,"
                   "\"lights\":{"
                   "\"back\":{\"mode\":\"%s\",\"color\":\"%s\",\"brightness\":%u,\"speed\":%u},"
@@ -1673,7 +2274,7 @@ static size_t buildState(char* buf, size_t cap) {
                   (unsigned)(ambiCfg.gammaX10 / 10), (unsigned)(ambiCfg.gammaX10 % 10),
                   (unsigned)ambiCfg.brightness, ambiCfg.blackOff ? "true" : "false",
                   (unsigned)ambiCfg.maxWidth, ambiCfg.preview ? "true" : "false",
-                  ambiCfg.colorInvert ? "true" : "false", metricsJson, compJson, boardJson,
+                  ambiCfg.colorInvert ? "true" : "false", metricsJson, screenJson, compJson, boardJson,
                   modeName(backOut.mode), bc, (unsigned)backOut.brightness, (unsigned)backOut.speed,
                   modeName(topOut.mode), tc, (unsigned)topOut.brightness, (unsigned)topOut.speed,
                   modeName(backOut.mode), modeName(topOut.mode),
@@ -1684,11 +2285,12 @@ static size_t buildState(char* buf, size_t cap) {
                   lastLimited ? "true" : "false", ledsJson);
 }
 
+static char stateBuf[14336];
+
 static void sendState(uint8_t num) {
-  static char buf[4096];
-  size_t n = buildState(buf, sizeof buf);
-  if (n >= sizeof buf) n = sizeof buf - 1;
-  ws.sendTXT(num, buf, n);
+  size_t n = buildState(stateBuf, sizeof stateBuf);
+  if (n >= sizeof stateBuf) n = sizeof stateBuf - 1;
+  ws.sendTXT(num, stateBuf, n);
 }
 
 static size_t buildSources(char* buf, size_t cap) {
@@ -1738,11 +2340,10 @@ static bool hasWebClient() {
 }
 
 static void broadcastState() {
-  static char buf[4096];
-  size_t n = buildState(buf, sizeof buf);
-  if (n >= sizeof buf) n = sizeof buf - 1;
+  size_t n = buildState(stateBuf, sizeof stateBuf);
+  if (n >= sizeof stateBuf) n = sizeof stateBuf - 1;
   for (uint8_t i = 0; i < WEBSOCKETS_SERVER_CLIENT_MAX; i++)
-    if (roles[i] != Role::None) ws.sendTXT(i, buf, n);
+    if (roles[i] != Role::None) ws.sendTXT(i, stateBuf, n);
 }
 
 static void sendMetricsConfig() {
@@ -1976,7 +2577,7 @@ static void handleText(uint8_t num, const char* payload, size_t length, uint32_t
     case Msg::ConfigSet: {
       lastActivityMs = now;
       if (sleeping) wakeBoard(now, "config.set");
-      if (length > 2048) {
+      if (length > 8192) {
         sendError(num, t, "too_large");
         break;
       }
@@ -3648,6 +4249,336 @@ static const char* applyMetricsConfig(JsonVariantConst v) {
   return nullptr;
 }
 
+// ---------------------------------------------------------------- screen.config
+static void screenSetDefault() {
+  // Без временного ScreenCfg на стеке: структура выросла после добавления
+  // параметров шрифта, а обработчик config.set живёт на небольшом стеке loopTask.
+  screenCfg.magic = SCR_MAGIC;
+  screenCfg.version = SCR_VERSION;
+  screenCfg.count = 0;
+  screenCfg.bg = 0x282828;
+  copyStr(screenCfg.tmpl, sizeof screenCfg.tmpl, "default");
+}
+
+static const char* screenFamilyName(uint8_t f) {
+  switch (f) {
+    case FF_MONO: return "mono";
+    case FF_SERIF: return "serif";
+    default: return "sans";
+  }
+}
+
+static bool parseScreenFamily(const char* s, uint8_t& out) {
+  if (!s) return false;
+  if (!strcmp(s, "sans")) out = FF_SANS;
+  else if (!strcmp(s, "mono")) out = FF_MONO;
+  else if (!strcmp(s, "serif")) out = FF_SERIF;
+  else return false;
+  return true;
+}
+
+// Старый формат с одним именем пресета: поддерживаем при приёме, чтобы не ломать
+// уже сохранённые раскладки и сторонние клиенты.
+static bool applyScreenLegacyFont(const char* s, ScreenEl& e) {
+  if (!s) return false;
+  if (!strcmp(s, "small")) { e.family = FF_MONO; e.fontSize = 13; e.fontWeight = 400; }
+  else if (!strcmp(s, "medium")) { e.family = FF_MONO; e.fontSize = 13; e.fontWeight = 400; }
+  else if (!strcmp(s, "large")) { e.family = FF_MONO; e.fontSize = 15; e.fontWeight = 400; }
+  else if (!strcmp(s, "xl")) { e.family = FF_MONO; e.fontSize = 20; e.fontWeight = 400; }
+  else if (!strcmp(s, "title")) { e.family = FF_SANS; e.fontSize = 30; e.fontWeight = 400; }
+  else if (!strcmp(s, "sub")) { e.family = FF_SANS; e.fontSize = 24; e.fontWeight = 400; }
+  else return false;
+  return true;
+}
+
+static const char* screenAlignName(uint8_t a) {
+  return a == 1 ? "right" : a == 2 ? "center" : "left";
+}
+
+static bool parseScreenAlign(const char* s, uint8_t& out) {
+  if (!s) return false;
+  if (!strcmp(s, "left")) out = 0;
+  else if (!strcmp(s, "right")) out = 1;
+  else if (!strcmp(s, "center")) out = 2;
+  else return false;
+  return true;
+}
+
+static size_t formatScreenConfigJson(char* buf, size_t cap) {
+  if (!cap) return 0;
+  buf[0] = 0;
+  char tmpl[32];
+  jsonEsc(tmpl, sizeof tmpl, screenCfg.tmpl[0] ? screenCfg.tmpl : "default");
+  size_t n = 0;
+  n = appendf(buf, cap, n, "{\"template\":\"%s\",\"bg\":\"#%06x\",\"elements\":[",
+              tmpl, (unsigned)(screenCfg.bg & 0xFFFFFF));
+  for (uint8_t i = 0; i < screenCfg.count; i++) {
+    const ScreenEl& e = screenCfg.els[i];
+    if (i) n = appendf(buf, cap, n, ",");
+    switch (e.type) {
+      case SE_BOX:
+        n = appendf(buf, cap, n,
+                    "{\"type\":\"box\",\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d,"
+                    "\"color\":\"#%06x\",\"radius\":%u}",
+                    (int)e.x, (int)e.y, (int)e.w, (int)e.h,
+                    (unsigned)(e.c & 0xFFFFFF), (unsigned)e.radius);
+        break;
+      case SE_LINE:
+        n = appendf(buf, cap, n,
+                    "{\"type\":\"line\",\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d,"
+                    "\"color\":\"#%06x\",\"color2\":\"#%06x\"}",
+                    (int)e.x, (int)e.y, (int)e.w, (int)e.h,
+                    (unsigned)(e.c & 0xFFFFFF), (unsigned)(e.c2 & 0xFFFFFF));
+        break;
+      case SE_TEXT: {
+        char text[SCR_STR_MAX * 2];
+        jsonEsc(text, sizeof text, e.s);
+        n = appendf(buf, cap, n,
+                    "{\"type\":\"text\",\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d,"
+                    "\"text\":\"%s\",\"color\":\"#%06x\",\"bg\":\"#%06x\","
+                    "\"font_family\":\"%s\",\"font_size\":%u,\"font_weight\":%u,"
+                    "\"font_italic\":%s,\"letter_spacing\":%d,"
+                    "\"align\":\"%s\",\"marquee\":%s}",
+                    (int)e.x, (int)e.y, (int)e.w, (int)e.h, text,
+                    (unsigned)(e.c & 0xFFFFFF), (unsigned)(e.b & 0xFFFFFF),
+                    screenFamilyName(e.family), (unsigned)e.fontSize,
+                    (unsigned)e.fontWeight, e.italic ? "true" : "false",
+                    (int)e.letterSpacing, screenAlignName(e.align),
+                    e.marquee ? "true" : "false");
+        break;
+      }
+      case SE_BAR: {
+        char field[SCR_STR_MAX * 2];
+        jsonEsc(field, sizeof field, e.s);
+        n = appendf(buf, cap, n,
+                    "{\"type\":\"bar\",\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d,"
+                    "\"field\":\"%s\",\"color\":\"#%06x\",\"color2\":\"#%06x\","
+                    "\"rail\":\"#%06x\",\"bg\":\"#%06x\",\"knob\":%s}",
+                    (int)e.x, (int)e.y, (int)e.w, (int)e.h, field,
+                    (unsigned)(e.c & 0xFFFFFF), (unsigned)(e.c2 & 0xFFFFFF),
+                    (unsigned)(e.rail & 0xFFFFFF), (unsigned)(e.b & 0xFFFFFF),
+                    e.knob ? "true" : "false");
+        break;
+      }
+      case SE_ICON: {
+        char field[SCR_STR_MAX * 2];
+        jsonEsc(field, sizeof field, e.s);
+        n = appendf(buf, cap, n,
+                    "{\"type\":\"icon\",\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d,"
+                    "\"field\":\"%s\",\"color\":\"#%06x\",\"bg\":\"#%06x\"}",
+                    (int)e.x, (int)e.y, (int)e.w, (int)e.h, field,
+                    (unsigned)(e.c & 0xFFFFFF), (unsigned)(e.b & 0xFFFFFF));
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  n = appendf(buf, cap, n, "]}");
+  return n;
+}
+
+static const char* screenReadColor(JsonObjectConst o, const char* key, uint32_t def,
+                                   uint32_t& out) {
+  JsonVariantConst j = o[key];
+  if (j.isNull()) { out = def; return nullptr; }
+  if (!j.is<const char*>()) return "screen.el: цвет задаётся строкой #rrggbb";
+  if (!parseHexColor(j.as<const char*>(), out)) return "screen.el: цвет задаётся #rrggbb";
+  return nullptr;
+}
+
+static const char* parseScreenEl(JsonVariantConst v, ScreenEl& e, uint32_t screenBg) {
+  if (!v.is<JsonObjectConst>()) return "screen.elements: нужен массив объектов";
+  JsonObjectConst o = v.as<JsonObjectConst>();
+  const char* ts = o["type"] | "";
+  if (!strcmp(ts, "box")) e.type = SE_BOX;
+  else if (!strcmp(ts, "line")) e.type = SE_LINE;
+  else if (!strcmp(ts, "text")) e.type = SE_TEXT;
+  else if (!strcmp(ts, "bar")) e.type = SE_BAR;
+  else if (!strcmp(ts, "icon")) e.type = SE_ICON;
+  else return "screen.el.type: box/line/text/bar/icon";
+
+  JsonVariantConst jx = o["x"], jy = o["y"], jw = o["w"], jh = o["h"];
+  if (!jx.is<int>() || !jy.is<int>() || !jw.is<int>() || !jh.is<int>())
+    return "screen.el: x,y,w,h задаются целыми";
+  const int x = jx.as<int>(), y = jy.as<int>(), w = jw.as<int>(), h = jh.as<int>();
+  if (w < 1 || h < 1 || x < 0 || y < 0 || x + w > SCR_W || y + h > SCR_H)
+    return "screen.el: элемент вне экрана 320x240";
+  if (e.type == SE_TEXT || e.type == SE_ICON || e.type == SE_BAR) {
+    if (h > SCRATCH_H) return "screen.el: высота текста/полосы/иконки не больше 64";
+  }
+  if (e.type == SE_ICON && (w < 4 || h < 4))
+    return "screen.el: иконка не меньше 4x4";
+  e.x = (int16_t)x; e.y = (int16_t)y; e.w = (int16_t)w; e.h = (int16_t)h;
+
+  uint32_t defC = 0xd4be98;
+  if (e.type == SE_BOX) defC = 0x32302f;
+  else if (e.type == SE_LINE || e.type == SE_BAR) defC = 0xd8a657;
+  const char* err = screenReadColor(o, "color", defC, e.c);
+  if (err) return err;
+  err = screenReadColor(o, "color2", e.c, e.c2);
+  if (err) return err;
+  err = screenReadColor(o, "bg", screenBg, e.b);
+  if (err) return err;
+  err = screenReadColor(o, "rail", 0x45403d, e.rail);
+  if (err) return err;
+
+  JsonVariantConst jr = o["radius"];
+  if (!jr.isNull()) {
+    if (!jr.is<int>()) return "screen.el.radius: целое 0..30";
+    const int r = jr.as<int>();
+    if (r < 0 || r > 30) return "screen.el.radius: 0..30";
+    e.radius = (uint8_t)r;
+  }
+  if (e.type == SE_TEXT) {
+    JsonVariantConst jf = o["font"];
+    if (!jf.isNull()) {
+      if (!jf.is<const char*>() || !applyScreenLegacyFont(jf.as<const char*>(), e))
+        return "screen.el.font: small/medium/large/xl/title/sub";
+    }
+    JsonVariantConst jfam = o["font_family"];
+    if (!jfam.isNull()) {
+      if (!jfam.is<const char*>() || !parseScreenFamily(jfam.as<const char*>(), e.family))
+        return "screen.el.font_family: sans/mono/serif";
+    }
+    JsonVariantConst jsz = o["font_size"];
+    if (!jsz.isNull()) {
+      if (!jsz.is<int>()) return "screen.el.font_size: целое 6..64";
+      const int sz = jsz.as<int>();
+      if (sz < 6 || sz > 64) return "screen.el.font_size: 6..64";
+      e.fontSize = (uint8_t)sz;
+    }
+    JsonVariantConst jw = o["font_weight"];
+    if (!jw.isNull()) {
+      if (!jw.is<int>()) return "screen.el.font_weight: целое 100..900";
+      const int wgt = jw.as<int>();
+      if (wgt < 100 || wgt > 900) return "screen.el.font_weight: 100..900";
+      e.fontWeight = (uint16_t)wgt;
+    }
+    JsonVariantConst ji = o["font_italic"];
+    if (!ji.isNull()) {
+      if (!ji.is<bool>()) return "screen.el.font_italic: bool";
+      e.italic = ji.as<bool>();
+    }
+    JsonVariantConst jls = o["letter_spacing"];
+    if (!jls.isNull()) {
+      if (!jls.is<int>()) return "screen.el.letter_spacing: целое -4..16";
+      const int ls = jls.as<int>();
+      if (ls < -4 || ls > 16) return "screen.el.letter_spacing: -4..16";
+      e.letterSpacing = (int8_t)ls;
+    }
+  }
+  JsonVariantConst ja = o["align"];
+  if (!ja.isNull()) {
+    if (!ja.is<const char*>() || !parseScreenAlign(ja.as<const char*>(), e.align))
+      return "screen.el.align: left/right/center";
+  }
+  JsonVariantConst jm = o["marquee"];
+  if (!jm.isNull()) {
+    if (!jm.is<bool>()) return "screen.el.marquee: bool";
+    e.marquee = jm.as<bool>();
+  }
+  JsonVariantConst jk = o["knob"];
+  if (!jk.isNull()) {
+    if (!jk.is<bool>()) return "screen.el.knob: bool";
+    e.knob = jk.as<bool>();
+  }
+  if (e.type == SE_BAR && e.knob) {
+    if (y < 3 || y + h + 3 > SCR_H || h + 6 > SCRATCH_H)
+      return "screen.el.knob: нужен отступ 3px и высота до 58";
+  }
+
+  const bool fieldType = (e.type == SE_BAR || e.type == SE_ICON);
+  JsonVariantConst js = o[fieldType ? "field" : "text"];
+  if (!js.isNull()) {
+    if (!js.is<const char*>()) return fieldType ? "screen.el.field: строка" : "screen.el.text: строка";
+    const char* s = js.as<const char*>();
+    if (strlen(s) >= SCR_STR_MAX) return "screen.el: строка длиннее 71 байта";
+    for (const char* p = s; *p; p++)
+      if ((unsigned char)*p < 0x20) return "screen.el: управляющие символы запрещены";
+    copyStr(e.s, sizeof e.s, s);
+  }
+  if (fieldType && !e.s[0]) return "screen.el.field: нужно поле данных";
+  return nullptr;
+}
+
+static void saveScreenConfig();
+
+static const char* applyScreenConfig(JsonVariantConst v) {
+  if (!v.is<JsonObjectConst>()) return "screen.config: нужен объект";
+  JsonObjectConst o = v.as<JsonObjectConst>();
+  // Статический буфер вместо ScreenCfg на стеке: config.set приходит в loopTask,
+  // а полная структура раскладки уже больше 2 КБ.
+  static ScreenCfg tmp;
+  tmp.magic = SCR_MAGIC;
+  tmp.version = SCR_VERSION;
+  tmp.count = 0;
+  tmp.bg = 0x282828;
+  copyStr(tmp.tmpl, sizeof tmp.tmpl, "custom");
+
+  JsonVariantConst jt = o["template"];
+  if (!jt.isNull()) {
+    if (!jt.is<const char*>()) return "screen.template: строка";
+    const char* s = jt.as<const char*>();
+    if (strlen(s) >= sizeof tmp.tmpl) return "screen.template: до 15 символов";
+    copyStr(tmp.tmpl, sizeof tmp.tmpl, *s ? s : "custom");
+  }
+
+  JsonVariantConst jb = o["bg"];
+  if (!jb.isNull()) {
+    if (!jb.is<const char*>() || !parseHexColor(jb.as<const char*>(), tmp.bg))
+      return "screen.bg: #rrggbb";
+  }
+
+  JsonVariantConst je = o["elements"];
+  if (!je.isNull()) {
+    if (!je.is<JsonArrayConst>()) return "screen.elements: нужен массив";
+    JsonArrayConst arr = je.as<JsonArrayConst>();
+    if (arr.size() > SCR_CFG_MAX) return "screen.elements: не больше 20 элементов";
+    for (JsonVariantConst it : arr) {
+      if (tmp.count >= SCR_CFG_MAX) return "screen.elements: не больше 20 элементов";
+      ScreenEl& el = tmp.els[tmp.count];
+      el = ScreenEl();
+      const char* err = parseScreenEl(it, el, tmp.bg);
+      if (err) return err;
+      tmp.count++;
+    }
+  }
+
+  if (tmp.count == 0) {
+    screenSetDefault();
+  } else {
+    if (!strcmp(tmp.tmpl, "default")) copyStr(tmp.tmpl, sizeof tmp.tmpl, "custom");
+    screenCfg = tmp;
+  }
+  saveScreenConfig();
+  redrawAll();
+  return nullptr;
+}
+
+static void loadScreenConfig() {
+  screenSetDefault();
+  if (!uiPrefs.begin("ui", true)) return;
+  if (uiPrefs.getBytesLength("scr") == sizeof(ScreenCfg)) {
+    static ScreenCfg tmp;
+    if (uiPrefs.getBytes("scr", &tmp, sizeof tmp) == sizeof tmp &&
+        tmp.magic == SCR_MAGIC && tmp.version == SCR_VERSION &&
+        tmp.count <= SCR_CFG_MAX) {
+      tmp.tmpl[sizeof tmp.tmpl - 1] = 0;
+      if (!tmp.tmpl[0]) copyStr(tmp.tmpl, sizeof tmp.tmpl, "custom");
+      if (tmp.count == 0) screenSetDefault();
+      else screenCfg = tmp;
+    }
+  }
+  uiPrefs.end();
+}
+
+static void saveScreenConfig() {
+  if (!uiPrefs.begin("ui", false)) return;
+  uiPrefs.putBytes("scr", &screenCfg, sizeof(ScreenCfg));
+  uiPrefs.end();
+}
+
 static void applyLcdBacklight() {
   int pct = sleeping ? 0 : lcdBrightness;
   if (pct < 0) pct = 0;
@@ -3842,6 +4773,9 @@ static const char* applyConfig(JsonVariantConst d) {
   if (!strcmp(key, "metrics.config")) {
     return applyMetricsConfig(v);
   }
+  if (!strcmp(key, "screen.config")) {
+    return applyScreenConfig(v);
+  }
   if (!strcmp(key, "comp.encoder") || !strcmp(key, "comp.display") ||
       !strcmp(key, "comp.light_back") || !strcmp(key, "comp.light_top")) {
     if (!v.is<bool>()) return "comp.*: bool";
@@ -3964,7 +4898,7 @@ static const char* applyConfig(JsonVariantConst d) {
     lightsDirty = true;
     return nullptr;
   }
-  return "unknown_key: поддержаны sleep_after_s, lcd_brightness, transition_ms, enc.config, ambi.config, metrics.config и comp.*";
+  return "unknown_key: поддержаны sleep_after_s, lcd_brightness, transition_ms, enc.config, ambi.config, metrics.config, screen.config и comp.*";
 }
 
 static void wakeBoard(uint32_t now, const char* why) {
@@ -4026,6 +4960,7 @@ void setup() {
 
   loadUiConfig();
   loadMetricsConfig();
+  loadScreenConfig();
   loadAmbiConfig();
   lastActivityMs = millis();
   ledcSetup(0, 5000, 8);

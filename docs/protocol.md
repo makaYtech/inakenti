@@ -100,10 +100,44 @@
 | `ambi.config` | object | кеша + плата-лент | настройки ambilight; см. [`ambilight.md`](ambilight.md) |
 | `enc.config` | object | кеша | привязки и тайминги энкодера; см. [`encoder.md`](encoder.md) |
 | `metrics.config` | object | кеша | настройки метрик; см. [`metrics.md`](metrics.md) |
+| `screen.config` | object | кеша | раскладка главного экрана 320×240; см. раздел ниже |
 | `comp.encoder` / `comp.display` / `comp.light_back` / `comp.light_top` | bool | кеша | ручные флаги компонентов |
 | `back.offset`, `back.left_len`, `back.right_len`, `back.gap`, `back.reverse` | int/bool | — | deprecated, читаются для совместимости, не используются |
 
-Ключи, которые кеша применяет через плату-лент (`transition_ms`, `ambi.config`), при изменении пересылаются `LC`-кадром. Ошибки приходят в `error.msg`: `invalid_config: ...`, `unknown_key: ...`, `too_large` (JSON > 2 КБ). При ошибке состояние не меняется. Прошивка применяет `sleep_after_s`, `lcd_brightness`, `transition_ms`, `enc.config`, `ambi.config`, `metrics.config` и `comp.*`.
+Ключи, которые кеша применяет через плату-лент (`transition_ms`, `ambi.config`), при изменении пересылаются `LC`-кадром. Ошибки приходят в `error.msg`: `invalid_config: ...`, `unknown_key: ...`, `too_large` (JSON > 8 КБ). При ошибке состояние не меняется. Прошивка применяет `sleep_after_s`, `lcd_brightness`, `transition_ms`, `enc.config`, `ambi.config`, `metrics.config`, `screen.config` и `comp.*`.
+
+#### `screen.config` — главный экран
+
+```json
+{
+  "t": "config.set",
+  "key": "screen.config",
+  "value": {
+    "template": "player",
+    "bg": "#282828",
+    "elements": [
+      {"type": "box", "x": 0, "y": 0, "w": 320, "h": 26, "color": "#32302f", "radius": 0},
+      {"type": "line", "x": 0, "y": 26, "w": 320, "h": 2, "color": "#d8a657", "color2": "#e78a4e"},
+      {"type": "text", "x": 16, "y": 38, "w": 288, "h": 40, "text": "{track.title}",
+       "color": "#d4be98", "bg": "#32302f", "font_family": "sans", "font_size": 30,
+       "font_weight": 400, "font_italic": false, "letter_spacing": 0,
+       "align": "left", "marquee": true},
+      {"type": "bar", "x": 46, "y": 124, "w": 160, "h": 12, "field": "track.progress",
+       "color": "#d8a657", "color2": "#e78a4e", "rail": "#45403d", "bg": "#32302f", "knob": true},
+      {"type": "icon", "x": 16, "y": 118, "w": 24, "h": 24, "field": "track.status",
+       "color": "#a9b665", "bg": "#32302f"}
+    ]
+  }
+}
+```
+
+- `template` — строка до 15 символов (обычно `default`, `player`, `metrics`, `minimal`, `status` или `custom`); `bg` — `#rrggbb`. Пустые `elements` или `template: "default"` возвращают встроенный экран прошивки и сбрасывают пользовательскую раскладку.
+- Элементов не больше 20. Координаты и размеры целые, элементы целиком в пределах 320×240. Высота `text`/`bar`/`icon` — не больше 64 px, иконка — не меньше 4×4. `bar` с `knob: true` требует `y >= 3`, `y + h + 3 <= 240` и `h <= 58`.
+- Цвета — `#rrggbb`. `text`: `text`, `bg`, `font_family` (`sans`/`mono`/`serif`), `font_size` (целое 6..64 px), `font_weight` (целое 100..900; 400 — обычный, 700 — жирный; на плате синтетически утолщается до 3 px), `font_italic` (bool, синтетический наклон), `letter_spacing` (целое −4..16 px), `align` (`left`/`center`/`right`), `marquee` (bool). Старое поле `font` (`small`/`medium`/`large`/`xl`/`title`/`sub`) принимается при разборе для совместимости и переводится в `font_family`/`font_size`/`font_weight`; в `state` всегда отдаются новые поля. Размер шрифта на плате получается масштабированием ближайшей кириллической гарнитуры U8g2, поэтому произвольный размер в диапазоне 6–64 px доступен без фиксированного списка пресетов. В `text` поддерживаются поля в фигурных скобках: трек (`track.title`, `track.artist`, `track.album`, `track.pos`, `track.len`, `track.time`, `track.status`, `track.liked`, `track.progress`, `track.playing`), источник/устройство (`source.label`, `device.name`, `device.ip`, `pc.status`, `pc.online`, `scene`, `light.back`, `light.top`), громкость (`volume.pct`, `volume.text`, `volume.muted`), метрики (`metrics.cpu.pct`, `metrics.cpu.temp`, `metrics.cpu.cores`, `metrics.cpu.turbo`, `metrics.cpu.freq`, `metrics.ram.*`, `metrics.gpu.*`, `metrics.gpu.vram_*`, `metrics.swap.*`, `metrics.disk.*`, `metrics.zram.*`, `metrics.net.rx`, `metrics.net.tx`, `metrics.net.iface`, `metrics.net.up`, `metrics.net.speed`) и плата (`board.temp`, `board.uptime`, `board.heap`, `board.rssi`, `board.fw`, `board.ip`). Неизвестное поле выводит `?`.
+- `bar`: `field` — процентное поле (`track.progress`, `volume.pct`, `metrics.cpu.pct`, `metrics.ram.pct`, `metrics.gpu.pct`, `metrics.gpu.vram_pct`, `metrics.swap.pct`, `metrics.disk.pct`, `metrics.zram.pct`), цвета `color`→`color2`, `rail`, фон `bg`, `knob`.
+- `icon`: `field` — `track.status`, `track.liked`, `pc.online`, `volume.muted`, `light.back`, `light.top`, `track.playing`; цвета `color`, фон `bg`.
+- Строки `text` и `field` — до 71 байта UTF-8, без управляющих символов. Карточки (`box`) и линии (`line`) рисуются под текстом/полосами/иконками.
+- Конфиг сохраняется в NVS кеши и переживает перезагрузку; после применения экран перерисовывается сразу, кеши текста/полос/иконок сбрасываются. В `state` он возвращается как `config.screen` в том же формате.
 
 ## Плата → все
 
@@ -125,7 +159,7 @@
   "sleeping": false,
   "lcd_on": true,
   "source": "spotify",
-  "fw": "0.12.0",
+  "fw": "0.13.0",
   "scene": "normal",
   "config": {
     "sleep_after_s": 600,
@@ -136,6 +170,7 @@
             "click_hold": "ambient_toggle", "double_ms": 320, "triple_ms": 600,
             "long_ms": 700, "click_hold_ms": 700, "click_hold_window_ms": 400,
             "volume_step": 2, "volume_accel": true, "invert_rotation": false},
+    "screen": {"template": "default", "bg": "#282828", "elements": []},
     "ambi": {"enabled": false, "auto": true, "output": "auto", "sample": "bottom",
              "bottom_pct": 35, "zones": 50, "reverse": true, "fps": 30,
              "smoothing_ms": 120, "gamma": 2.2, "brightness": 80, "black_off": true,
@@ -183,7 +218,7 @@
 2. **Idle ПК** (`idle: true`): гаснет только ambilight. Остальной свет и экран не трогаются.
 3. **Сон:** ПК оффлайн **и** нет действий с энкодера дольше `sleep_after_s`; пока открыто меню, сон не наступает. Гаснет всё (обе ленты, подсветка экрана), **кроме режима `desk`**. Будит любое действие энкодера, команда из webui или возвращение ПК.
 4. **Лимит тока 4000 мА** (БП 25 Вт, 5 В, запас 20%). Ток считается по реальным цветам каждого кадра: `1 мА` на включённый диод + `20 мА` за каждый полный цветовой канал. Приоритет: `desk → ambilight → остальное`.
-5. Настройки света, выбранный источник, `transition_ms`, `enc.config`, `ambi.config` хранятся в NVS и переживают перезагрузку.
+5. Настройки света, выбранный источник, `transition_ms`, `enc.config`, `ambi.config`, `metrics.config` и `screen.config` хранятся в NVS и переживают перезагрузку.
 6. Подсказка `restore_top`: при уходе с desk в другой режим верхняя гаснет в 0, появляется подсказка на 3 с; короткое нажатие возвращает верхнюю, таймаут/вращение/другое действие оставляет её выключенной.
 
 ## UDP-кадры

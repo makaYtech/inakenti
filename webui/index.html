@@ -4,12 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#1d2021">
-  <title>inakenti · свет</title>
+<title>inakenti</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
   <header class="top">
-    <div class="brand">inakenti <span>свет</span></div>
+    <div class="brand">inakenti</div>
     <div class="top-right">
       <div class="conn-status" aria-live="polite">
         <span id="dot" class="dot offline" aria-hidden="true"></span>
@@ -313,6 +313,69 @@
           <output id="transition-ms-v">300 мс</output>
         </label>
         <p class="meta">Сон наступает, когда ПК оффлайн и энкодер не трогали указанное время. Режим «Desk» продолжает гореть. Переход — плавность включения и выключения лент.</p>
+      </section>
+
+      <section class="card screen-editor-card">
+        <div class="card-head">
+          <div>
+            <h2>Редактор экрана</h2>
+            <p class="meta">Элементы главного экрана 320×240, привязка к данным и готовые шаблоны</p>
+          </div>
+          <span id="se-badge" class="badge">встроенный</span>
+        </div>
+
+        <div class="se-layout">
+          <div class="se-preview-col">
+            <div class="se-preview-wrap">
+              <canvas id="se-preview" width="640" height="480" aria-label="Предпросмотр экрана 320×240"></canvas>
+            </div>
+            <div class="se-preview-meta">
+              <span>Предпросмотр 320×240</span>
+              <span>Клик по экрану выбирает элемент</span>
+            </div>
+
+            <div>
+              <div class="se-subhead">
+                <h3>Шаблоны</h3>
+                <span class="se-count">выбери основу</span>
+              </div>
+              <div id="se-templates" class="se-templates" role="group" aria-label="Шаблоны экрана"></div>
+            </div>
+
+            <div class="se-actions">
+              <button id="se-apply" class="primary" type="button" disabled>Применить на плату</button>
+              <button id="se-reload" class="ghost" type="button">Загрузить с платы</button>
+              <button id="se-builtin" class="ghost" type="button">Вернуть встроенный</button>
+            </div>
+            <p id="se-dirty" class="hint">Загрузка настроек с платы…</p>
+          </div>
+
+          <div class="se-editor-col">
+            <label class="se-bg-row">
+              <span>Фон экрана</span>
+              <input type="color" id="se-bg" value="#282828">
+            </label>
+
+            <div>
+              <div class="se-subhead">
+                <h3>Элементы</h3>
+                <span id="se-count" class="se-count">0 / 20</span>
+              </div>
+              <div id="se-list" class="se-list" role="list"></div>
+            </div>
+
+            <div id="se-add" class="se-add">
+              <button type="button" data-add="text">+ Текст</button>
+              <button type="button" data-add="bar">+ Полоса</button>
+              <button type="button" data-add="icon">+ Иконка</button>
+              <button type="button" data-add="box">+ Карточка</button>
+              <button type="button" data-add="line">+ Линия</button>
+            </div>
+
+            <div id="se-props" class="se-props"></div>
+            <p class="se-hint-inline">Карточки и линии рисуются под текстом, полосами и иконками. До 20 элементов, высота текста/полосы/иконки до 64 px.</p>
+          </div>
+        </div>
       </section>
 
       <section class="card">
