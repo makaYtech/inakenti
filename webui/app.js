@@ -1692,6 +1692,779 @@ function bindEncoder() {
   });
 }
 
+/* ---------------------------------------------------------------- метрики */
+
+const METRIC_ORDER = ["cpu", "ram", "gpu", "swap", "disk", "zram"];
+const METRIC_NAMES = { cpu: "CPU", ram: "RAM", gpu: "GPU", swap: "Swap", disk: "Диск", zram: "ZRAM" };
+const METRIC_HINTS = {
+  cpu: "загрузка, температура, частота, турбо",
+  ram: "занято и свободно",
+  gpu: "загрузка, температура, ватты, VRAM",
+  swap: "занято, I/O",
+  disk: "занято, чтение/запись, busy",
+  zram: "занято, сжатие",
+};
+const METRIC_COLOR_DEFAULTS = {
+  cpu: "#a9b665", ram: "#7daea3", gpu: "#d3869b",
+  swap: "#e78a4e", disk: "#89b482", zram: "#d8a657",
+};
+const METRIC_DEFAULTS = {
+  interval_ms: 1000,
+  order: [...METRIC_ORDER],
+  enabled: { cpu: true, ram: true, gpu: true, swap: true, disk: true, zram: true },
+  units: { temp: "C", mem: "auto", net: "auto", freq: "auto" },
+  colors: { ...METRIC_COLOR_DEFAULTS },
+  thresholds: { warn: 60, crit: 85 },
+  net: { rx_color: "#89b482", tx_color: "#7daea3", scale: "auto" },
+};
+const METRIC_SAMPLE = {
+  cpu: { pct: 28, temp: 54, freq_mhz: 3200, cores: 16, turbo_cores: 10, non_turbo_cores: 6 },
+  ram: { pct: 63, used_mb: 9800, total_mb: 15600, free_mb: 5800 },
+  gpu: { pct: 14, temp: 41, power_w: 38, vram_pct: 15, vram_used_mb: 1200, vram_total_mb: 8000 },
+  swap: { pct: 41, used_mb: 3300, total_mb: 8000, in_mb_s: 0, out_mb_s: 0 },
+  disk: { pct: 87, used_gb: 420, total_gb: 500, read_mb_s: 1.2, write_mb_s: 0.4, busy_pct: 3 },
+  zram: { pct: 22, used_mb: 1100, total_mb: 5000, compr_ratio: 2.4 },
+  net: {
+    iface: "eno1", up: true, speed_mbps: 1000, rx_bps: 120000, tx_bps: 40000,
+    rx_total: 123456789, tx_total: 98765432, rx_session: 1234567, tx_session: 765432,
+  },
+};
+
+let metricsCfg = cloneMetrics(METRIC_DEFAULTS);
+let metricsValid = true;
+let latestMetrics = null;
+let netData = null;
+let netHistory = [];
+let netHistoryIface = "";
+let netHistoryIntervalMs = 1000;
+let netResizeRaf = 0;
+let components = { encoder: true, display: true, light_back: true, light_top: true };
+
+const isNum = (v) => typeof v === "number" && Number.isFinite(v);
+const clampNum = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
+function cloneMetrics(src) {
+  return {
+    interval_ms: src.interval_ms,
+    order: [...src.order],
+    enabled: { ...src.enabled },
+    units: { ...src.units },
+    colors: { ...src.colors },
+    thresholds: { ...src.thresholds },
+    net: { ...src.net },
+  };
+}
+
+function normHex(v, fallback) {
+  const s = String(v || "").toLowerCase();
+  return /^#[0-9a-f]{6}$/.test(s) ? s : fallback;
+}
+
+function hexToRgba(hex, alpha) {
+  const h = normHex(hex, "#89b482");
+  const r = parseInt(h.slice(1, 3), 16);
+  const g = parseInt(h.slice(3, 5), 16);
+  const b = parseInt(h.slice(5, 7), 16);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+function fmtTemp(c) {
+  if (!isNum(c)) return "--";
+  if (metricsCfg.units.temp === "F") return `${Math.round(c * 9 / 5 + 32)}°F`;
+  return `${Math.round(c)}°C`;
+}
+
+function fmtMem(mb) {
+  if (!isNum(mb) || mb < 0) return "--";
+  const u = metricsCfg.units.mem;
+  if (u === "GB") return `${(mb / 1024).toFixed(1)} ГБ`;
+  if (u === "MB") return `${Math.round(mb)} МБ`;
+  return mb >= 1024 ? `${(mb / 1024).toFixed(1)} ГБ` : `${Math.round(mb)} МБ`;
+}
+
+function fmtFreq(mhz) {
+  if (!isNum(mhz) || mhz <= 0) return "--";
+  const u = metricsCfg.units.freq;
+  if (u === "MHz") return `${Math.round(mhz)} МГц`;
+  if (u === "GHz") return `${(mhz / 1000).toFixed(2)} ГГц`;
+  return mhz >= 1000 ? `${(mhz / 1000).toFixed(1)} ГГц` : `${Math.round(mhz)} МГц`;
+}
+
+function fmtRate(bps) {
+  if (!isNum(bps) || bps < 0) return "--";
+  const u = metricsCfg.units.net;
+  if (u === "B/s") return `${Math.round(bps)} Б/с`;
+  if (u === "KB/s") return `${(bps / 1024).toFixed(1)} КБ/с`;
+  if (u === "MB/s") return `${(bps / 1048576).toFixed(2)} МБ/с`;
+  if (u === "Mbit/s") return `${(bps * 8 / 1000000).toFixed(2)} Мбит/с`;
+  if (bps < 1024) return `${Math.round(bps)} Б/с`;
+  if (bps < 1048576) return `${(bps / 1024).toFixed(1)} КБ/с`;
+  if (bps < 1073741824) return `${(bps / 1048576).toFixed(1)} МБ/с`;
+  return `${(bps / 1073741824).toFixed(2)} ГБ/с`;
+}
+
+function fmtBytes(bytes) {
+  if (!isNum(bytes) || bytes < 0) return "--";
+  if (bytes < 1024) return `${Math.round(bytes)} Б`;
+  if (bytes < 1048576) return `${Math.round(bytes / 1024)} КБ`;
+  if (bytes < 1073741824) return `${(bytes / 1048576).toFixed(1)} МБ`;
+  if (bytes < 1099511627776) return `${(bytes / 1073741824).toFixed(1)} ГБ`;
+  return `${(bytes / 1099511627776).toFixed(2)} ТБ`;
+}
+
+function fmtUptime(sec) {
+  if (!isNum(sec) || sec < 0) return "--";
+  const s = Math.floor(sec);
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s / 3600) % 24);
+  const m = Math.floor((s / 60) % 60);
+  if (d) return `${d}d ${h}h ${m}m`;
+  if (h) return `${h}h ${m}m`;
+  if (m) return `${m}m ${s % 60}s`;
+  return `${s}s`;
+}
+
+function metPct(id, data) {
+  if (!data || typeof data !== "object") return NaN;
+  const o = data[id];
+  return o && typeof o === "object" && isNum(o.pct) ? o.pct : NaN;
+}
+
+function metricDetailText(id, m) {
+  const parts = [];
+  const o = m && typeof m === "object" && m[id] && typeof m[id] === "object" ? m[id] : {};
+  if (id === "cpu") {
+    if (isNum(o.temp)) parts.push(fmtTemp(o.temp));
+    if (isNum(o.freq_mhz)) parts.push(fmtFreq(o.freq_mhz));
+    if (isNum(o.turbo_cores) && isNum(o.cores)) parts.push(`турбо ${Math.round(o.turbo_cores)}/${Math.round(o.cores)}`);
+    else if (isNum(o.cores)) parts.push(`ядер ${Math.round(o.cores)}`);
+    if (isNum(m.ram && m.ram.free_mb)) parts.push(`RAM своб. ${fmtMem(m.ram.free_mb)}`);
+  } else if (id === "ram") {
+    if (isNum(o.used_mb)) parts.push(`занято ${fmtMem(o.used_mb)}`);
+    if (isNum(o.free_mb)) parts.push(`свободно ${fmtMem(o.free_mb)}`);
+    if (!parts.length && isNum(o.total_mb)) parts.push(`всего ${fmtMem(o.total_mb)}`);
+  } else if (id === "gpu") {
+    if (isNum(o.temp)) parts.push(fmtTemp(o.temp));
+    if (isNum(o.power_w)) parts.push(`${Math.round(o.power_w)} Вт`);
+    if (isNum(o.vram_used_mb) && isNum(o.vram_total_mb)) {
+      parts.push(`VRAM ${fmtMem(o.vram_used_mb)} / ${fmtMem(o.vram_total_mb)}`);
+    } else if (isNum(o.vram_pct)) parts.push(`VRAM ${Math.round(o.vram_pct)}%`);
+  } else if (id === "swap") {
+    if (isNum(o.used_mb) && isNum(o.total_mb)) parts.push(`${fmtMem(o.used_mb)} / ${fmtMem(o.total_mb)}`);
+    if (isNum(o.in_mb_s) || isNum(o.out_mb_s)) {
+      parts.push(`I/O ${isNum(o.in_mb_s) ? o.in_mb_s.toFixed(1) : "--"} / ${isNum(o.out_mb_s) ? o.out_mb_s.toFixed(1) : "--"} МБ/с`);
+    }
+  } else if (id === "disk") {
+    if (isNum(o.used_gb) && isNum(o.total_gb)) parts.push(`${Math.round(o.used_gb)} / ${Math.round(o.total_gb)} ГБ`);
+    if (isNum(o.read_mb_s) || isNum(o.write_mb_s)) {
+      parts.push(`чт ${isNum(o.read_mb_s) ? o.read_mb_s.toFixed(1) : "--"} · зап ${isNum(o.write_mb_s) ? o.write_mb_s.toFixed(1) : "--"} МБ/с`);
+    }
+    if (isNum(o.busy_pct)) parts.push(`занят ${Math.round(o.busy_pct)}%`);
+  } else if (id === "zram") {
+    if (isNum(o.used_mb) && isNum(o.total_mb)) parts.push(`${fmtMem(o.used_mb)} / ${fmtMem(o.total_mb)}`);
+    if (isNum(o.compr_ratio)) parts.push(`сжатие ${o.compr_ratio.toFixed(1)}x`);
+  }
+  return parts.length ? parts.join(" · ") : "--";
+}
+
+function updateMetBadge() {
+  const el = $("met-badge");
+  if (!el) return;
+  const count = METRIC_ORDER.filter((id) => metricsCfg.enabled[id]).length;
+  el.textContent = `${count} / ${METRIC_ORDER.length}`;
+  el.className = "badge" + (count ? "" : " muted");
+}
+
+let metricsOrderSig = "";
+
+function renderMetricsOrder() {
+  const el = $("met-order");
+  if (!el) return;
+  const sig = metricsCfg.order.join(",");
+  if (metricsOrderSig === sig && el.children.length === metricsCfg.order.length) {
+    for (const id of metricsCfg.order) {
+      const row = el.querySelector(`.met-order-row[data-met-id="${id}"]`);
+      if (!row) return renderMetricsOrder.force();
+      const on = !!metricsCfg.enabled[id];
+      const cb = row.querySelector("input[data-met-enable]");
+      if (cb && document.activeElement !== cb) cb.checked = on;
+      row.classList.toggle("off", !on);
+    }
+    return;
+  }
+  renderMetricsOrder.force();
+}
+
+renderMetricsOrder.force = function () {
+  const el = $("met-order");
+  if (!el) return;
+  metricsOrderSig = metricsCfg.order.join(",");
+  el.innerHTML = metricsCfg.order.map((id, i) => {
+    const on = !!metricsCfg.enabled[id];
+    return `<div class="met-order-row${on ? "" : " off"}" role="listitem" data-met-id="${id}">
+      <label class="met-order-toggle">
+        <input type="checkbox" data-met-enable="${id}"${on ? " checked" : ""} aria-label="Показывать ${METRIC_NAMES[id]}">
+        <span class="met-order-name"><b>${METRIC_NAMES[id]}</b><small>${METRIC_HINTS[id] || ""}</small></span>
+      </label>
+      <div class="met-order-btns">
+        <button type="button" class="ghost" data-met-move="up" data-id="${id}" aria-label="Поднять ${METRIC_NAMES[id]}"${i === 0 ? " disabled" : ""}>↑</button>
+        <button type="button" class="ghost" data-met-move="down" data-id="${id}" aria-label="Опустить ${METRIC_NAMES[id]}"${i === metricsCfg.order.length - 1 ? " disabled" : ""}>↓</button>
+      </div>
+    </div>`;
+  }).join("");
+};
+
+function renderMetricsPreview() {
+  const el = $("met-preview");
+  if (!el) return;
+  const data = latestMetrics || METRIC_SAMPLE;
+  const src = $("met-preview-src");
+  if (src) src.textContent = latestMetrics ? "Живые данные от агента" : "Пример данных — агент ещё не присылал metrics";
+  const ids = metricsCfg.order.filter((id) => metricsCfg.enabled[id]);
+  if (!ids.length) {
+    el.innerHTML = '<p class="met-preview-empty">Все метрики выключены — экран платы покажет подсказку «включи в metrics.config».</p>';
+    return;
+  }
+  const warn = metricsCfg.thresholds.warn;
+  const crit = metricsCfg.thresholds.crit;
+  el.innerHTML = ids.map((id) => {
+    const pct = metPct(id, data);
+    const ok = isNum(pct);
+    const width = ok ? clampNum(pct, 0, 100) : 0;
+    let col = metricsCfg.colors[id];
+    if (ok && pct >= crit) col = "#ea6962";
+    else if (ok && pct >= warn) col = "#d8a657";
+    return `<div class="met-preview-row">
+      <span class="met-preview-name">${METRIC_NAMES[id]}</span>
+      <div class="met-preview-mid">
+        <div class="met-preview-track"><i style="width:${width}%;background:${col}"></i></div>
+        <div class="met-preview-detail">${seEsc(metricDetailText(id, data))}</div>
+      </div>
+      <span class="met-preview-pct${ok ? "" : " dim"}">${ok ? `${Math.round(pct)}%` : "--"}</span>
+    </div>`;
+  }).join("");
+}
+
+function syncNetColors() {
+  const rx = normHex(metricsCfg.net.rx_color, "#89b482");
+  const tx = normHex(metricsCfg.net.tx_color, "#7daea3");
+  if ($("net-rx-swatch")) $("net-rx-swatch").style.background = rx;
+  if ($("net-tx-swatch")) $("net-tx-swatch").style.background = tx;
+  setOut("net-scale-label", `масштаб: ${metricsCfg.net.scale === "fixed" ? "фиксированный" : "авто"} · точек ${netHistory.length}/120`);
+}
+
+function renderMetricsConfigUI() {
+  setIfIdle("met-interval", metricsCfg.interval_ms);
+  setOut("met-interval-v", `${metricsCfg.interval_ms} мс`);
+  setIfIdle("met-warn", metricsCfg.thresholds.warn);
+  setOut("met-warn-v", `${metricsCfg.thresholds.warn}%`);
+  setIfIdle("met-crit", metricsCfg.thresholds.crit);
+  setOut("met-crit-v", `${metricsCfg.thresholds.crit}%`);
+  setIfIdle("met-unit-temp", metricsCfg.units.temp);
+  setIfIdle("met-unit-mem", metricsCfg.units.mem);
+  setIfIdle("met-unit-net", metricsCfg.units.net);
+  setIfIdle("met-unit-freq", metricsCfg.units.freq);
+  document.querySelectorAll("[data-met-color]").forEach((input) => {
+    const id = input.dataset.metColor;
+    if (document.activeElement !== input && metricsCfg.colors[id]) input.value = metricsCfg.colors[id];
+  });
+  setIfIdle("met-net-rx", metricsCfg.net.rx_color);
+  setIfIdle("met-net-tx", metricsCfg.net.tx_color);
+  setIfIdle("met-net-scale", metricsCfg.net.scale);
+  updateMetBadge();
+  renderMetricsOrder();
+  renderMetricsPreview();
+  syncNetColors();
+}
+
+function applyMetricsConfig(raw) {
+  if (!raw || typeof raw !== "object" || !metricsValid) return;
+  const next = cloneMetrics(METRIC_DEFAULTS);
+
+  if (isNum(raw.interval_ms)) {
+    next.interval_ms = clampNum(Math.round(raw.interval_ms), 500, 10000);
+  }
+
+  const seen = new Set();
+  const order = [];
+  if (Array.isArray(raw.order)) {
+    for (const id of raw.order) {
+      if (METRIC_ORDER.includes(id) && !seen.has(id)) {
+        seen.add(id);
+        order.push(id);
+      }
+    }
+  }
+  for (const id of METRIC_ORDER) {
+    if (!seen.has(id)) {
+      seen.add(id);
+      order.push(id);
+    }
+  }
+  next.order = order;
+
+  const en = raw.enabled && typeof raw.enabled === "object" ? raw.enabled : {};
+  for (const id of METRIC_ORDER) {
+    next.enabled[id] = typeof en[id] === "boolean" ? en[id] : true;
+  }
+
+  const allowedUnits = {
+    temp: ["auto", "C", "F"],
+    mem: ["auto", "MB", "GB"],
+    net: ["auto", "B/s", "KB/s", "MB/s", "Mbit/s"],
+    freq: ["auto", "MHz", "GHz"],
+  };
+  const units = raw.units && typeof raw.units === "object" ? raw.units : {};
+  for (const key of Object.keys(allowedUnits)) {
+    if (typeof units[key] === "string" && allowedUnits[key].includes(units[key])) next.units[key] = units[key];
+  }
+
+  const colors = raw.colors && typeof raw.colors === "object" ? raw.colors : {};
+  for (const id of METRIC_ORDER) {
+    next.colors[id] = normHex(colors[id], METRIC_COLOR_DEFAULTS[id]);
+  }
+
+  const thr = raw.thresholds && typeof raw.thresholds === "object" ? raw.thresholds : {};
+  let warn = isNum(thr.warn) ? clampNum(Math.round(thr.warn), 0, 100) : 60;
+  let crit = isNum(thr.crit) ? clampNum(Math.round(thr.crit), 0, 100) : 85;
+  if (warn >= crit) {
+    warn = 60;
+    crit = 85;
+  }
+  next.thresholds = { warn, crit };
+
+  const net = raw.net && typeof raw.net === "object" ? raw.net : {};
+  next.net.rx_color = normHex(net.rx_color, "#89b482");
+  next.net.tx_color = normHex(net.tx_color, "#7daea3");
+  next.net.scale = net.scale === "fixed" ? "fixed" : "auto";
+
+  if (isNum(next.interval_ms)) netHistoryIntervalMs = next.interval_ms;
+  metricsCfg = next;
+  metricsValid = true;
+  const errEl = $("met-error");
+  if (errEl) {
+    errEl.textContent = "";
+    errEl.classList.add("hidden");
+  }
+  renderMetricsConfigUI();
+  renderNetwork();
+}
+
+function metricsPayload() {
+  return {
+    interval_ms: metricsCfg.interval_ms,
+    order: [...metricsCfg.order],
+    enabled: { ...metricsCfg.enabled },
+    units: { ...metricsCfg.units },
+    colors: { ...metricsCfg.colors },
+    thresholds: { ...metricsCfg.thresholds },
+    net: { ...metricsCfg.net },
+  };
+}
+
+function pushMetricsConfig(delay = 180) {
+  const { warn, crit } = metricsCfg.thresholds;
+  const errEl = $("met-error");
+  if (!(Number.isInteger(warn) && Number.isInteger(crit) && warn >= 0 && crit <= 100 && warn < crit)) {
+    metricsValid = false;
+    if (errEl) {
+      errEl.textContent = "Порог warn должен быть ниже crit (оба в диапазоне 0..100).";
+      errEl.classList.remove("hidden");
+    }
+    return false;
+  }
+  metricsValid = true;
+  if (errEl) {
+    errEl.textContent = "";
+    errEl.classList.add("hidden");
+  }
+  if (!connected || !ws || ws.readyState !== WebSocket.OPEN) {
+    showError("Нет связи с платой. Открой «Подключение».");
+    return false;
+  }
+  sendConfig("metrics.config", metricsPayload(), delay);
+  return true;
+}
+
+function bindMetrics() {
+  renderMetricsConfigUI();
+
+  $("met-interval").addEventListener("input", (e) => {
+    const v = Math.round(Number(e.target.value));
+    metricsCfg.interval_ms = clampNum(v, 500, 10000);
+    setOut("met-interval-v", `${metricsCfg.interval_ms} мс`);
+    pushMetricsConfig();
+  });
+
+  $("met-warn").addEventListener("input", (e) => {
+    const v = Math.round(Number(e.target.value));
+    metricsCfg.thresholds.warn = clampNum(v, 0, 100);
+    setOut("met-warn-v", `${metricsCfg.thresholds.warn}%`);
+    renderMetricsPreview();
+    pushMetricsConfig();
+  });
+
+  $("met-crit").addEventListener("input", (e) => {
+    const v = Math.round(Number(e.target.value));
+    metricsCfg.thresholds.crit = clampNum(v, 0, 100);
+    setOut("met-crit-v", `${metricsCfg.thresholds.crit}%`);
+    renderMetricsPreview();
+    pushMetricsConfig();
+  });
+
+  const unitMap = [
+    ["met-unit-temp", "temp"],
+    ["met-unit-mem", "mem"],
+    ["met-unit-net", "net"],
+    ["met-unit-freq", "freq"],
+  ];
+  for (const [id, key] of unitMap) {
+    $(id).addEventListener("change", (e) => {
+      metricsCfg.units[key] = e.target.value;
+      renderMetricsPreview();
+      renderNetwork();
+      pushMetricsConfig(0);
+    });
+  }
+
+  $("met-order").addEventListener("change", (e) => {
+    const cb = e.target.closest("input[data-met-enable]");
+    if (!cb) return;
+    const id = cb.dataset.metEnable;
+    if (!METRIC_ORDER.includes(id)) return;
+    metricsCfg.enabled[id] = cb.checked;
+    const row = cb.closest(".met-order-row");
+    if (row) row.classList.toggle("off", !cb.checked);
+    updateMetBadge();
+    renderMetricsPreview();
+    pushMetricsConfig(0);
+  });
+
+  $("met-order").addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-met-move]");
+    if (!b) return;
+    const id = b.dataset.id;
+    const i = metricsCfg.order.indexOf(id);
+    const j = b.dataset.metMove === "up" ? i - 1 : i + 1;
+    if (i < 0 || j < 0 || j >= metricsCfg.order.length) return;
+    [metricsCfg.order[i], metricsCfg.order[j]] = [metricsCfg.order[j], metricsCfg.order[i]];
+    renderMetricsOrder();
+    renderMetricsPreview();
+    pushMetricsConfig(0);
+  });
+
+  document.querySelectorAll("[data-met-color]").forEach((input) => {
+    input.addEventListener("input", (e) => {
+      const id = e.target.dataset.metColor;
+      if (!METRIC_ORDER.includes(id)) return;
+      metricsCfg.colors[id] = normHex(e.target.value, METRIC_COLOR_DEFAULTS[id]);
+      renderMetricsPreview();
+      pushMetricsConfig();
+    });
+  });
+
+  $("met-net-rx").addEventListener("input", (e) => {
+    metricsCfg.net.rx_color = normHex(e.target.value, "#89b482");
+    renderNetwork();
+    pushMetricsConfig();
+  });
+
+  $("met-net-tx").addEventListener("input", (e) => {
+    metricsCfg.net.tx_color = normHex(e.target.value, "#7daea3");
+    renderNetwork();
+    pushMetricsConfig();
+  });
+
+  $("met-net-scale").addEventListener("change", (e) => {
+    metricsCfg.net.scale = e.target.value === "fixed" ? "fixed" : "auto";
+    renderNetwork();
+    pushMetricsConfig(0);
+  });
+}
+
+function applyMetricsMessage(m) {
+  if (!m || typeof m !== "object") return;
+  latestMetrics = m;
+  netData = m.net && typeof m.net === "object" ? m.net : null;
+  if (netData) {
+    const rx = netData.rx_bps;
+    const tx = netData.tx_bps;
+    if (isNum(rx) && isNum(tx)) {
+      netHistory.push([Math.max(0, rx), Math.max(0, tx)]);
+      while (netHistory.length > 120) netHistory.shift();
+    }
+  }
+  renderMetricsPreview();
+  renderNetwork();
+}
+
+/* ---------------------------------------------------------------- сеть */
+
+function renderNetwork() {
+  if (!$("page-network")) return;
+  const hasNet = !!netData && typeof netData === "object";
+  const n = hasNet ? netData : {};
+  const iface = (hasNet && n.iface) ? String(n.iface) : (netHistoryIface || "");
+  setOut("net-iface", iface || "--");
+  const up = hasNet && typeof n.up === "boolean" ? n.up : null;
+  setOut("net-up", up === null ? "--" : up ? "подключено" : "нет линка");
+  setOut("net-speed", hasNet && isNum(n.speed_mbps) && n.speed_mbps > 0 ? `${Math.round(n.speed_mbps)} Мбит/с` : "--");
+  setOut("net-rx-now", hasNet && isNum(n.rx_bps) ? fmtRate(n.rx_bps) : "--");
+  setOut("net-tx-now", hasNet && isNum(n.tx_bps) ? fmtRate(n.tx_bps) : "--");
+  setOut("net-rx-total", hasNet && isNum(n.rx_total) ? fmtBytes(n.rx_total) : "--");
+  setOut("net-tx-total", hasNet && isNum(n.tx_total) ? fmtBytes(n.tx_total) : "--");
+  setOut("net-rx-session", hasNet && isNum(n.rx_session) ? fmtBytes(n.rx_session) : "--");
+  setOut("net-tx-session", hasNet && isNum(n.tx_session) ? fmtBytes(n.tx_session) : "--");
+
+  const badge = $("net-state");
+  if (badge) {
+    if (!hasNet) {
+      badge.textContent = "нет данных";
+      badge.className = "badge muted";
+    } else if (up) {
+      badge.textContent = "подключено";
+      badge.className = "badge";
+    } else {
+      badge.textContent = "нет линка";
+      badge.className = "badge offline";
+    }
+  }
+  setOut("net-hint", `До 120 точек с интервалом ${netHistoryIntervalMs} мс из metrics.config. «Сбросить историю» очищает только график в webui, история в RAM платы остаётся.`);
+  syncNetColors();
+  drawNetGraph();
+}
+
+function drawNetGraph() {
+  const canvas = $("net-graph");
+  if (!canvas || !canvas.getContext) return;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+
+  const cssW = canvas.clientWidth || 640;
+  const cssH = canvas.clientHeight || 260;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const pxW = Math.round(cssW * dpr);
+  const pxH = Math.round(cssH * dpr);
+  if (canvas.width !== pxW || canvas.height !== pxH) {
+    canvas.width = pxW;
+    canvas.height = pxH;
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cssW, cssH);
+
+  let maxV = 0;
+  for (const s of netHistory) maxV = Math.max(maxV, s[0], s[1]);
+  const scaleMax = metricsCfg.net.scale === "fixed" ? 1048576 : (maxV > 0 ? maxV * 1.15 : 1024);
+
+  ctx.font = '12px ui-monospace, SFMono-Regular, Consolas, monospace';
+  ctx.textBaseline = "middle";
+  let maxLabelW = 0;
+  for (let i = 0; i <= 4; i++) {
+    maxLabelW = Math.max(maxLabelW, ctx.measureText(fmtRate(Math.max(0, scaleMax * (1 - i / 4)))).width);
+  }
+  const padL = Math.min(cssW * 0.42, Math.max(58, Math.ceil(maxLabelW) + 20));
+  const padR = 14;
+  const padT = 14;
+  const padB = 18;
+  const plotW = Math.max(1, cssW - padL - padR);
+  const plotH = Math.max(1, cssH - padT - padB);
+
+  for (let i = 0; i <= 4; i++) {
+    const y = padT + plotH * i / 4;
+    ctx.strokeStyle = "rgba(90, 82, 76, .55)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(padL, y);
+    ctx.lineTo(padL + plotW, y);
+    ctx.stroke();
+    ctx.fillStyle = "#928374";
+    ctx.textAlign = "right";
+    ctx.fillText(fmtRate(Math.max(0, scaleMax * (1 - i / 4))), padL - 8, y);
+  }
+
+  if (!netHistory.length) {
+    ctx.fillStyle = "#928374";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.font = '13px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+    ctx.fillText("нет данных — ждём metrics от агента", padL + plotW / 2, padT + plotH / 2);
+    return;
+  }
+
+  const xAt = (i) => padL + plotW - ((netHistory.length - 1 - i) * plotW / 119);
+  const yAt = (v) => padT + plotH - clampNum(v / scaleMax, 0, 1) * plotH;
+  const rxCol = normHex(metricsCfg.net.rx_color, "#89b482");
+  const txCol = normHex(metricsCfg.net.tx_color, "#7daea3");
+
+  const fillArea = (idx, col) => {
+    if (netHistory.length < 2) return;
+    ctx.beginPath();
+    netHistory.forEach((s, i) => {
+      const x = xAt(i);
+      const y = yAt(s[idx]);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.lineTo(xAt(netHistory.length - 1), padT + plotH);
+    ctx.lineTo(xAt(0), padT + plotH);
+    ctx.closePath();
+    const grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
+    grad.addColorStop(0, hexToRgba(col, 0.20));
+    grad.addColorStop(1, hexToRgba(col, 0));
+    ctx.fillStyle = grad;
+    ctx.fill();
+  };
+
+  const strokeLine = (idx, col) => {
+    ctx.beginPath();
+    netHistory.forEach((s, i) => {
+      const x = xAt(i);
+      const y = yAt(s[idx]);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 2.2;
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    ctx.stroke();
+    if (netHistory.length === 1) {
+      const s = netHistory[0];
+      ctx.beginPath();
+      ctx.arc(xAt(0), yAt(s[idx]), 3, 0, Math.PI * 2);
+      ctx.fillStyle = col;
+      ctx.fill();
+    }
+  };
+
+  fillArea(0, rxCol);
+  fillArea(1, txCol);
+  strokeLine(0, rxCol);
+  strokeLine(1, txCol);
+}
+
+function applyNetHistory(m) {
+  if (!m || typeof m !== "object") return;
+  if (m.iface) netHistoryIface = String(m.iface);
+  if (isNum(m.interval_ms)) netHistoryIntervalMs = Math.round(m.interval_ms);
+  else if (isNum(metricsCfg.interval_ms)) netHistoryIntervalMs = metricsCfg.interval_ms;
+  const samples = Array.isArray(m.samples) ? m.samples : [];
+  netHistory = samples.slice(-120).map((pair) => {
+    const rx = Array.isArray(pair) && isNum(pair[0]) ? Math.max(0, pair[0]) : 0;
+    const tx = Array.isArray(pair) && isNum(pair[1]) ? Math.max(0, pair[1]) : 0;
+    return [rx, tx];
+  });
+  renderNetwork();
+}
+
+function bindNetwork() {
+  $("net-clear").addEventListener("click", () => {
+    netHistory = [];
+    renderNetwork();
+    showToast("История сети в webui очищена");
+  });
+
+  window.addEventListener("resize", () => {
+    cancelAnimationFrame(netResizeRaf);
+    netResizeRaf = requestAnimationFrame(drawNetGraph);
+  });
+}
+
+/* ---------------------------------------------------------------- плата */
+
+const RESET_REASON_LABELS = {
+  power_on: "включение питания",
+  external: "внешний сброс",
+  software: "программный сброс",
+  panic: "паника",
+  int_wdt: "watchdog (interrupt)",
+  task_wdt: "watchdog (task)",
+  watchdog: "watchdog",
+  deepsleep: "deep sleep",
+  brownout: "просадка питания",
+  sdio: "SDIO",
+  unknown: "неизвестно",
+};
+
+const COMPONENT_KEYS = ["encoder", "display", "light_back", "light_top"];
+const COMPONENT_INPUTS = {
+  encoder: "comp-encoder",
+  display: "comp-display",
+  light_back: "comp-light-back",
+  light_top: "comp-light-top",
+};
+
+function applyBoard(b) {
+  if (!b || typeof b !== "object") return;
+  setOut("board-temp", isNum(b.temp_c) ? `${b.temp_c.toFixed(1)} °C` : "--");
+  setOut("board-uptime", isNum(b.uptime_s) ? fmtUptime(b.uptime_s) : "--");
+  setOut("board-heap-free", isNum(b.heap_free) ? fmtBytes(b.heap_free) : "--");
+  setOut("board-heap-min", isNum(b.heap_min) ? fmtBytes(b.heap_min) : "--");
+  setOut("board-rssi", isNum(b.rssi) ? `${Math.round(b.rssi)} dBm` : "--");
+  setOut("board-ip", b.ip ? String(b.ip) : "--");
+  setOut("board-fw", b.fw ? String(b.fw) : "--");
+  setOut("board-fw-badge", b.fw ? `fw ${b.fw}` : "--");
+  const code = b.reset_reason ? String(b.reset_reason) : "";
+  const label = RESET_REASON_LABELS[code];
+  setOut("board-reset", code ? (label && label !== code ? `${code} · ${label}` : code) : "--");
+}
+
+function renderComponents() {
+  for (const key of COMPONENT_KEYS) {
+    const el = $(COMPONENT_INPUTS[key]);
+    if (!el) continue;
+    if (document.activeElement !== el) el.checked = !!components[key];
+    const row = el.closest(".comp-row");
+    if (row) row.classList.toggle("off", !components[key]);
+  }
+}
+
+function applyComponents(c) {
+  if (!c || typeof c !== "object") {
+    renderComponents();
+    return;
+  }
+  for (const key of COMPONENT_KEYS) {
+    if (typeof c[key] === "boolean") components[key] = c[key];
+  }
+  renderComponents();
+}
+
+function bindBoard() {
+  renderComponents();
+
+  for (const key of COMPONENT_KEYS) {
+    const el = $(COMPONENT_INPUTS[key]);
+    if (!el) continue;
+    el.addEventListener("change", (e) => {
+      const on = e.target.checked;
+      if (!connected || !ws || ws.readyState !== WebSocket.OPEN) {
+        showError("Нет связи с платой. Открой «Подключение».");
+        e.target.checked = !on;
+        components[key] = !on;
+        renderComponents();
+        return;
+      }
+      components[key] = on;
+      renderComponents();
+      sendConfig(`comp.${key}`, on, 0);
+    });
+  }
+
+  $("comp-reset").addEventListener("click", () => {
+    if (!connected || !ws || ws.readyState !== WebSocket.OPEN) {
+      showError("Нет связи с платой. Открой «Подключение».");
+      return;
+    }
+    for (const key of COMPONENT_KEYS) {
+      components[key] = true;
+      sendConfig(`comp.${key}`, true, 0);
+    }
+    renderComponents();
+    showToast("Флаги компонентов сброшены");
+  });
+}
+
 /* ---------------------------------------------------------------- состояние */
 
 function setSleep(sleeping) {
@@ -1738,6 +2511,7 @@ function applySettings(cfg) {
   }
   applyEncConfig(cfg.enc);
   if (cfg.screen) seApplyStateConfig(cfg.screen);
+  if (cfg.metrics) applyMetricsConfig(cfg.metrics);
 }
 
 function applySources(m) {
@@ -1778,6 +2552,8 @@ function applyState(m) {
   state = m;
   if (m.fw) setFw(m.fw);
   applyLeds(m.leds);
+  applyBoard(m.board);
+  applyComponents(m.components);
   if (m.config && m.config.ambi) applyAmbiConfig(m.config.ambi);
   if (m.ambi) applyAmbiStatus(m.ambi);
 
@@ -1882,10 +2658,15 @@ function connect() {
     try { m = JSON.parse(ev.data); } catch { return; }
     if (m.t === "state") applyState(m);
     else if (m.t === "sources") applySources(m);
+    else if (m.t === "metrics") applyMetricsMessage(m);
+    else if (m.t === "net.history") applyNetHistory(m);
     else if (m.t === "ambi.preview") renderAmbiPreview(m.zones);
     else if (m.t === "hello") {
       setFw(m.fw);
       setStatus("online", `плата ${m.fw || ""}`.trim());
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ t: "net.history.get" }));
+      }
     } else if (m.t === "error") {
       showError(m.msg || "ошибка платы");
     }
@@ -1984,6 +2765,12 @@ function showPage(name) {
     if (on) t.setAttribute("aria-current", "page");
     else t.removeAttribute("aria-current");
   });
+  if (name === "network") {
+    renderNetwork();
+    requestAnimationFrame(drawNetGraph);
+  } else if (name === "metrics") {
+    renderMetricsPreview();
+  }
   try { history.replaceState(null, "", `#${name}`); } catch { /* file:// */ }
 }
 
@@ -1997,6 +2784,9 @@ function init() {
   bindAmbilight();
   bindEncoder();
   bindScreenEditor();
+  bindMetrics();
+  bindNetwork();
+  bindBoard();
 
   $("conn-toggle").addEventListener("click", () => {
     const isOpen = !$("conn-panel").classList.contains("hidden");

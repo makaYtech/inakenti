@@ -479,43 +479,195 @@
     </section>
 
     <section id="page-metrics" class="page" hidden>
-      <section class="card soon">
+      <section class="card">
         <div class="card-head">
           <div>
             <h2>Метрики</h2>
-            <p class="meta">Система ПК и экран платы</p>
+            <p class="meta">Интервал, пороги, состав и оформление экрана платы · metrics.config</p>
           </div>
-          <span class="badge soon-badge">скоро</span>
+          <span class="badge" id="met-badge">--</span>
         </div>
-        <p class="soon-lead">Страница появится после переработки метрик. Сейчас webui не показывает системные данные, а на плате остаются старые шесть строк.</p>
-        <ul class="soon-list">
-          <li>CPU с turbo-ядрами, GPU с VRAM и ваттами</li>
-          <li>Свободная RAM, swap, диск без swap, zram</li>
-          <li>Порядок, единицы и цвета полос</li>
-          <li>Три метрики на главном экране платы</li>
-        </ul>
+        <p id="met-error" class="warn hidden" role="alert"></p>
+        <div class="grid">
+          <div>
+            <label class="row">
+              <span>Интервал</span>
+              <input type="range" id="met-interval" min="500" max="10000" step="100" value="1000">
+              <output id="met-interval-v">1000 мс</output>
+            </label>
+            <label class="row">
+              <span>Warn, %</span>
+              <input type="range" id="met-warn" min="0" max="100" step="1" value="60">
+              <output id="met-warn-v">60%</output>
+            </label>
+            <label class="row">
+              <span>Crit, %</span>
+              <input type="range" id="met-crit" min="0" max="100" step="1" value="85">
+              <output id="met-crit-v">85%</output>
+            </label>
+            <p class="hint">Warn должен быть ниже crit. Ниже warn полоса цвета метрики, от warn — жёлтая, от crit — красная. Интервал отправляется агенту на лету.</p>
+          </div>
+          <div class="met-fields">
+            <label class="met-field">
+              <span>Температура</span>
+              <select id="met-unit-temp">
+                <option value="auto">Авто</option>
+                <option value="C">°C</option>
+                <option value="F">°F</option>
+              </select>
+            </label>
+            <label class="met-field">
+              <span>Память</span>
+              <select id="met-unit-mem">
+                <option value="auto">Авто</option>
+                <option value="MB">МБ</option>
+                <option value="GB">ГБ</option>
+              </select>
+            </label>
+            <label class="met-field">
+              <span>Скорость сети</span>
+              <select id="met-unit-net">
+                <option value="auto">Авто</option>
+                <option value="B/s">Б/с</option>
+                <option value="KB/s">КБ/с</option>
+                <option value="MB/s">МБ/с</option>
+                <option value="Mbit/s">Мбит/с</option>
+              </select>
+            </label>
+            <label class="met-field">
+              <span>Частота</span>
+              <select id="met-unit-freq">
+                <option value="auto">Авто</option>
+                <option value="MHz">МГц</option>
+                <option value="GHz">ГГц</option>
+              </select>
+            </label>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>Порядок и видимость</h2>
+            <p class="meta">Галочки включают метрики, стрелки меняют порядок на экране платы</p>
+          </div>
+        </div>
+        <div id="met-order" class="met-order" role="list" aria-label="Порядок метрик"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>Цвета</h2>
+            <p class="meta">Полосы метрик и график сети</p>
+          </div>
+        </div>
+        <div class="met-colors">
+          <label class="met-color-field"><span>CPU</span><input type="color" data-met-color="cpu" value="#a9b665"></label>
+          <label class="met-color-field"><span>RAM</span><input type="color" data-met-color="ram" value="#7daea3"></label>
+          <label class="met-color-field"><span>GPU</span><input type="color" data-met-color="gpu" value="#d3869b"></label>
+          <label class="met-color-field"><span>Swap</span><input type="color" data-met-color="swap" value="#e78a4e"></label>
+          <label class="met-color-field"><span>Диск</span><input type="color" data-met-color="disk" value="#89b482"></label>
+          <label class="met-color-field"><span>ZRAM</span><input type="color" data-met-color="zram" value="#d8a657"></label>
+          <label class="met-color-field"><span>RX (приём)</span><input type="color" id="met-net-rx" value="#89b482"></label>
+          <label class="met-color-field"><span>TX (отдача)</span><input type="color" id="met-net-tx" value="#7daea3"></label>
+        </div>
+        <label class="row met-scale-row">
+          <span>Масштаб сети</span>
+          <select id="met-net-scale">
+            <option value="auto">Авто по максимуму</option>
+            <option value="fixed">Фиксированный (1 МБ/с)</option>
+          </select>
+          <output></output>
+        </label>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>Предпросмотр</h2>
+            <p class="meta" id="met-preview-src">Пример данных</p>
+          </div>
+        </div>
+        <div id="met-preview" class="met-preview"></div>
+        <p class="hint">Показывает только включённые метрики в выбранном порядке. Значения обновляются из сообщений metrics от агента, а при их отсутствии берётся пример.</p>
       </section>
     </section>
 
     <section id="page-network" class="page" hidden>
-      <section class="card soon">
+      <section class="card">
         <div class="card-head">
           <div>
             <h2>Сеть</h2>
-            <p class="meta">Приём и отдача</p>
+            <p class="meta">Один график RX/TX · приём и отдача</p>
           </div>
-          <span class="badge soon-badge">скоро</span>
+          <span id="net-state" class="badge muted">нет данных</span>
         </div>
-        <p class="soon-lead">Отдельная страница с графиком появится вместе с новыми метриками.</p>
-        <ul class="soon-list">
-          <li>Один график RX/TX</li>
-          <li>Текущие значения и суммы за всё время</li>
-          <li>Имя интерфейса и скорость линка</li>
-        </ul>
+
+        <div class="net-now">
+          <div class="net-stat">
+            <span>Приём</span>
+            <b id="net-rx-now">--</b>
+          </div>
+          <div class="net-stat">
+            <span>Отдача</span>
+            <b id="net-tx-now">--</b>
+          </div>
+        </div>
+
+        <div class="net-graph-wrap">
+          <canvas id="net-graph" width="1200" height="320" aria-label="График скорости сети RX/TX"></canvas>
+        </div>
+        <div class="net-legend">
+          <span><i id="net-rx-swatch"></i>RX</span>
+          <span><i id="net-tx-swatch"></i>TX</span>
+          <span id="net-scale-label">масштаб: авто</span>
+        </div>
+
+        <div class="net-actions">
+          <button id="net-clear" class="ghost" type="button">Сбросить историю</button>
+        </div>
+        <p id="net-hint" class="hint">До 120 точек с интервалом из metrics.config. «Сбросить историю» очищает только график в webui, история в RAM платы остаётся.</p>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>Соединение и трафик</h2>
+            <p class="meta">Данные агента с ПК</p>
+          </div>
+        </div>
+        <div class="kv"><span>Интерфейс</span><output id="net-iface">--</output></div>
+        <div class="kv"><span>Состояние</span><output id="net-up">--</output></div>
+        <div class="kv"><span>Скорость линка</span><output id="net-speed">--</output></div>
+        <div class="kv"><span>Принято всего</span><output id="net-rx-total">--</output></div>
+        <div class="kv"><span>Отдано всего</span><output id="net-tx-total">--</output></div>
+        <div class="kv"><span>Принято за сессию</span><output id="net-rx-session">--</output></div>
+        <div class="kv"><span>Отдано за сессию</span><output id="net-tx-session">--</output></div>
       </section>
     </section>
 
     <section id="page-board" class="page" hidden>
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>Плата кеши</h2>
+            <p class="meta">Здоровье ESP32-S3: чип, память, Wi-Fi и прошивка</p>
+          </div>
+          <span class="badge" id="board-fw-badge">--</span>
+        </div>
+        <div class="kv"><span>Температура чипа</span><output id="board-temp">--</output></div>
+        <div class="kv"><span>Uptime</span><output id="board-uptime">--</output></div>
+        <div class="kv"><span>Heap свободно</span><output id="board-heap-free">--</output></div>
+        <div class="kv"><span>Heap минимум</span><output id="board-heap-min">--</output></div>
+        <div class="kv"><span>RSSI Wi-Fi</span><output id="board-rssi">--</output></div>
+        <div class="kv"><span>IP-адрес</span><output id="board-ip">--</output></div>
+        <div class="kv"><span>mDNS</span><output id="board-mdns">inakenti.local</output></div>
+        <div class="kv"><span>Прошивка</span><output id="board-fw">--</output></div>
+        <div class="kv"><span>Причина сброса</span><output id="board-reset">--</output></div>
+      </section>
+
       <section class="card">
         <div class="card-head">
           <div>
@@ -531,20 +683,33 @@
         <p class="hint">Адрес плата сообщает сама по UDP; вручную его задавать не нужно. Если ленты не отвечают, проверь питание и Wi-Fi второй платы.</p>
       </section>
 
-      <section class="card soon">
+      <section class="card">
         <div class="card-head">
           <div>
-            <h2>Плата</h2>
-            <p class="meta">Здоровье ESP32 и компоненты</p>
+            <h2>Компоненты</h2>
+            <p class="meta">Ручные флаги для будущего умного дома</p>
           </div>
-          <span class="badge soon-badge">скоро</span>
+          <button id="comp-reset" class="ghost" type="button">Сбросить флаги</button>
         </div>
-        <p class="soon-lead">Страница появится после добавления метрик платы в прошивку.</p>
-        <ul class="soon-list">
-          <li>Температура чипа, uptime, heap, RSSI</li>
-          <li>Флаги наличия энкодера, экрана и лент</li>
-          <li>Задел под умный дом</li>
-        </ul>
+        <div class="comp-grid">
+          <label class="comp-row">
+            <input type="checkbox" id="comp-encoder" checked>
+            <span><b>Энкодер</b><small>KY-040 на плате кеши</small></span>
+          </label>
+          <label class="comp-row">
+            <input type="checkbox" id="comp-display" checked>
+            <span><b>Экран</b><small>ST7789 320×240</small></span>
+          </label>
+          <label class="comp-row">
+            <input type="checkbox" id="comp-light-back" checked>
+            <span><b>Задняя лента</b><small>49 диодов · GPIO 47</small></span>
+          </label>
+          <label class="comp-row">
+            <input type="checkbox" id="comp-light-top" checked>
+            <span><b>Верхняя лента</b><small>43 диода · GPIO 21</small></span>
+          </label>
+        </div>
+        <p class="hint">Это не автоопределение, а ручные флаги в NVS кеши. Снятый флаг не ошибка — компонент просто помечается как отсутствующий для будущих сценариев.</p>
       </section>
     </section>
   </main>
