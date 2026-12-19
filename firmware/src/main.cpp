@@ -54,7 +54,7 @@ using namespace inak;
 #define WIFI_TX_POWER WIFI_POWER_15dBm    // компромисс между пиками тока и стабильностью связи
 #endif
 #ifndef PANEL_REFRESH_MS
-#define PANEL_REFRESH_MS 2000             // как часто тихо переписывать регистры дисплея
+#define PANEL_REFRESH_MS 0                // 0 = выключено: перезапись регистров ST7789 на живом экране давала мерцание
 #endif
 #ifndef HEAL_MS
 #define HEAL_MS 0                         // 0 = самолечение выключено (ухудшало картинку); >0: период перерисовки, мс
@@ -532,20 +532,36 @@ static void drawBar(int x, int y, int w, int h, int fillPx, uint16_t c1, uint16_
 
 // Бегущая строка: короткий текст стоит, длинный едет с паузой в начале.
 // Ширина текста кешируется (tw), чтобы не считать её на каждом тике.
+// ST7789 после сброса работает в normal mode с FRCTRL2=0x0F = 60 Гц (datasheet
+// 9.2.16). TE-вывод чипа на плату не разведён, поэтому аппаратный VSync
+// недоступен; держим отрисовку на виртуальной сетке 60 Гц. Шаг строки — 2 px
+// ровно через 2 кадра панели (33.3 мс, ~30 обновлений/с, ~60 px/с), чтобы
+// не было биений 30 мс против 16.67 мс и рывков через кадр. Расписание
+// бегущих строк считается в номерах кадров, а не в millis(): заголовок и
+// исполнитель обновляются в чётные/нечётные кадры по очереди, чтобы не
+// отдавать в SPI два больших блока в одном кадре (пик ~16 мс на 20 МГц).
+constexpr uint32_t DISPLAY_FPS = 60;
+constexpr uint32_t DISPLAY_FRAME_US = (1000000 + DISPLAY_FPS / 2) / DISPLAY_FPS;
+constexpr int MARQUEE_STEP_PX = 2;
+constexpr uint32_t MARQUEE_STEP_FRAMES = 2;
+constexpr uint32_t MARQUEE_PAUSE_FRAMES = (DISPLAY_FPS * 1500 + 500) / 1000;
+static uint32_t uiFrame = 0;
+
 struct Marquee {
   char text[128] = "";
   int off = 0, tw = -1;
-  uint32_t nextStep = 0;
+  uint32_t nextFrame = 0;
+  uint8_t phaseFrames = 0;
   bool dirty = true;
-  void set(const char* s, uint32_t now) {
+  void set(const char* s, uint32_t frame) {
     if (!strcmp(text, s)) return;
     copyStr(text, sizeof text, s);
     off = 0;
     tw = -1;
-    nextStep = now + 1500;
+    nextFrame = frame + MARQUEE_PAUSE_FRAMES + phaseFrames;
     dirty = true;
   }
-  void tick(int x, int y, int w, int h, const uint8_t* font, uint16_t fg, uint32_t now,
+  void tick(int x, int y, int w, int h, const uint8_t* font, uint16_t fg, uint32_t frame,
             uint16_t bg = P_PANEL) {
     if (tw < 0) tw = textWidth(text, font);
     if (tw <= w) {
@@ -554,15 +570,15 @@ struct Marquee {
       return;
     }
     const int GAP = 40;
-    if (dirty || now >= nextStep) {
+    if (dirty || (int32_t)(frame - nextFrame) >= 0) {
       drawText(x, y, w, h, text, font, fg, bg, 0, -off, -off + tw + GAP);
       if (dirty) dirty = false;
       else {
-        off += 3;  // реже перерисовка, та же скорость
+        off += MARQUEE_STEP_PX;
         if (off >= tw + GAP) {
           off = 0;
-          nextStep = now + 1500;
-        } else nextStep = now + 45;
+          nextFrame = frame + MARQUEE_PAUSE_FRAMES + phaseFrames;
+        } else nextFrame = frame + MARQUEE_STEP_FRAMES;
       }
     }
   }
@@ -1327,6 +1343,7 @@ static void screenResetCaches() {
     screenMq[i].text[0] = 0;
     screenMq[i].off = 0;
     screenMq[i].tw = -1;
+    screenMq[i].phaseFrames = (uint8_t)(i & 1);
     screenMq[i].dirty = true;
     screenBarLast[i] = -999;
     screenIconLast[i] = -999;
@@ -1387,9 +1404,9 @@ static void customDrawStatic() {
   screenResetCaches();
 }
 
-static void screenTickMarquee(Marquee& m, const ScreenEl& e, const char* val, uint32_t now,
+static void screenTickMarquee(Marquee& m, const ScreenEl& e, const char* val,
                               uint16_t fg, uint16_t bg) {
-  m.set(val, now);
+  m.set(val, uiFrame);
   if (m.tw < 0) {
     ScreenTextStyle st;
     screenPrepTextStyle(e, st);
@@ -1401,15 +1418,15 @@ static void screenTickMarquee(Marquee& m, const ScreenEl& e, const char* val, ui
     return;
   }
   const int GAP = 40;
-  if (m.dirty || now >= m.nextStep) {
+  if (m.dirty || (int32_t)(uiFrame - m.nextFrame) >= 0) {
     screenDrawStyledText(e.x, e.y, e.w, e.h, e, val, fg, bg, 0, -m.off, -m.off + m.tw + GAP);
     if (m.dirty) m.dirty = false;
     else {
-      m.off += 3;
+      m.off += MARQUEE_STEP_PX;
       if (m.off >= m.tw + GAP) {
         m.off = 0;
-        m.nextStep = now + 1500;
-      } else m.nextStep = now + 45;
+        m.nextFrame = uiFrame + MARQUEE_PAUSE_FRAMES + m.phaseFrames;
+      } else m.nextFrame = uiFrame + MARQUEE_STEP_FRAMES;
     }
   }
 }
@@ -1422,7 +1439,7 @@ static void customDrawDynamic(uint32_t now) {
       screenFormatTemplate(e.s, val, sizeof val, now);
       const uint16_t fg = color565(e.c), bg = color565(e.b);
       if (e.marquee) {
-        screenTickMarquee(screenMq[i], e, val, now, fg, bg);
+        screenTickMarquee(screenMq[i], e, val, fg, bg);
       } else if (!screenTextValid[i] || strcmp(screenTextLast[i], val)) {
         screenDrawStyledText(e.x, e.y, e.w, e.h, e, val, fg, bg, e.align);
         copyStr(screenTextLast[i], sizeof screenTextLast[i], val);
@@ -1550,14 +1567,14 @@ static void drawPlayer(uint32_t now) {
   if (f) mqTitle.dirty = mqArtist.dirty = true;
   // заголовок и исполнитель — крупно
   if (track.valid && (track.title[0] || track.artist[0])) {
-    mqTitle.set(track.title[0] ? track.title : "Без названия", now);
-    mqArtist.set(track.artist, now);
+    mqTitle.set(track.title[0] ? track.title : "Без названия", uiFrame);
+    mqArtist.set(track.artist, uiFrame);
   } else if (track.valid) {
-    mqTitle.set("Ничего не играет", now);
-    mqArtist.set("", now);
+    mqTitle.set("Ничего не играет", uiFrame);
+    mqArtist.set("", uiFrame);
   } else {
-    mqTitle.set("Ожидание данных от ПК", now);
-    mqArtist.set("", now);
+    mqTitle.set("Ожидание данных от ПК", uiFrame);
+    mqArtist.set("", uiFrame);
   }
   bool dim = !track.valid || !pcOnline;
   static bool lastDim = false;
@@ -1566,8 +1583,8 @@ static void drawPlayer(uint32_t now) {
     mqTitle.dirty = mqArtist.dirty = true;
     forceBars = true;
   }
-  mqTitle.tick(X0, Y_TITLE, CW, H_TITLE, u8g2_font_inr30_t_cyrillic, dim ? P_DIM : P_FG, now);
-  mqArtist.tick(X0, Y_ARTIST, CW, H_ARTIST, u8g2_font_inr24_t_cyrillic, dim ? P_DIM : T_PURPLE, now);
+  mqTitle.tick(X0, Y_TITLE, CW, H_TITLE, u8g2_font_inr30_t_cyrillic, dim ? P_DIM : P_FG, uiFrame);
+  mqArtist.tick(X0, Y_ARTIST, CW, H_ARTIST, u8g2_font_inr24_t_cyrillic, dim ? P_DIM : T_PURPLE, uiFrame);
 
   // позиция в треке: между сообщениями агента досчитываем сами
   uint32_t pos = track.pos_ms;
@@ -2185,7 +2202,7 @@ static size_t buildState(char* buf, size_t cap) {
   const bool ambiEnabled = backOut.mode == LightMode::Ambilight;
   bool ambiActive = ambiShouldRun();
   bool ambiStale = ambiActive &&
-                   (!ambiFrameSeen || (uint32_t)(millis() - ambiLastFrameMs) > AMBI_STALE_MS);
+                   (!ambiFrameSeen || (int32_t)(millis() - ambiLastFrameMs) > (int32_t)AMBI_STALE_MS);
 #ifdef LEDS_REMOTE
   // На второй плате состояние ambilight знает она сама.
   if (ledsOnline) {
@@ -3104,7 +3121,7 @@ static void ambiStep(uint32_t now) {
   if (dt < 0) dt = 0;
   if (dt > 100) dt = 100;
 
-  const bool stale = !ambiFrameSeen || (uint32_t)(now - ambiLastFrameMs) > AMBI_STALE_MS;
+  const bool stale = !ambiFrameSeen || (int32_t)(now - ambiLastFrameMs) > (int32_t)AMBI_STALE_MS;
   const float tau = (float)ambiCfg.smoothingMs;
   const float a = tau <= 0.0f ? 1.0f : 1.0f - expf(-dt / tau);
 
@@ -4972,6 +4989,8 @@ void setup() {
   tft.setSPISpeed(TFT_SPI_HZ);
   tft.invertDisplay(TFT_INVERT);
   tft.setRotation(1);
+  mqTitle.phaseFrames = 0;
+  mqArtist.phaseFrames = 1;  // чередуем кадры бегущих строк (пик SPI вдвое ниже)
   drawStatic();
   applyLcdBacklight();
   setupEncoder();
@@ -5042,8 +5061,10 @@ void loop() {
   updateAmbiDemand();
 
   // тихое восстановление регистров дисплея после возможных просадок питания
+  // (по умолчанию выключено: перезапись COLMOD/MADCTL/INV/DISPON на работающем
+  // экране заметно мерцала; включать только для диагностики через -D PANEL_REFRESH_MS=...)
   static uint32_t lastRefresh = 0;
-  if (now - lastRefresh >= PANEL_REFRESH_MS) {
+  if (PANEL_REFRESH_MS > 0 && now - lastRefresh >= PANEL_REFRESH_MS) {
     lastRefresh = now;
     refreshPanel();
   }
@@ -5079,19 +5100,38 @@ void loop() {
     if (hasWebClient()) broadcastState();
   }
 
-  static uint32_t lastUi = 0;
-  if (!menuOpen && !sleeping && now - lastUi >= 30) {
-    lastUi = now;
-    static uint32_t lastSlow = 0;
-    drawPlayer(now);
-    if (now - lastSlow >= 250) {  // статус и метрики меняются медленно
-      lastSlow = now;
-      if (healLabels) {
-        healLabels = false;
-        drawLabels();
-      }
-      drawStatus(now);
+  // Виртуальный VSync: сетка 60 Гц по micros(), а не фиксированный 16 мс,
+  // который плывёт относительно 60-герцовой развёртки ST7789.
+  static uint32_t nextUiUs = 0;
+  static bool uiClockReady = false;
+  if (!menuOpen && !sleeping) {
+    const uint32_t us = micros();
+    if (!uiClockReady) {
+      uiClockReady = true;
+      nextUiUs = us;
     }
+    if ((int32_t)(us - nextUiUs) >= 0) {
+      nextUiUs += DISPLAY_FRAME_US;
+      if ((int32_t)(us - nextUiUs) >= 0) {
+        // Долгая операция (WiFi/WS/SPI) съела целый кадр — не догоняем пачкой,
+        // а стартуем со следующего периода от текущего момента.
+        nextUiUs = us + DISPLAY_FRAME_US;
+      }
+      ++uiFrame;
+      const uint32_t uiNow = millis();
+      drawPlayer(uiNow);
+      static uint32_t lastSlow = 0;
+      if (uiNow - lastSlow >= 250) {  // статус и метрики меняются медленно
+        lastSlow = uiNow;
+        if (healLabels) {
+          healLabels = false;
+          drawLabels();
+        }
+        drawStatus(uiNow);
+      }
+    }
+  } else {
+    uiClockReady = false;
   }
 
   // страница «Плата» в открытом меню обновляется сама (температура, uptime, heap)

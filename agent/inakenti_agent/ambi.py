@@ -16,13 +16,14 @@ log = logging.getLogger("ambi")
 PROTO = 1
 # Плата-лент перерисовывает ленту раз в LIGHT_FRAME_MS (33 мс), поэтому
 # кадры чаще ~30/с всё равно не попадут на ленту — только сожгут CPU и сеть.
+# Касается и реального захвата, и тестового источника --ambi fake.
 MAX_RENDER_FPS = 30
 
 DEFAULTS = {
     "output": "auto",
     "sample": "bottom",
     "bottom_pct": 35,
-    "zones": 50,
+    "zones": 49,
     "reverse": True,
     "fps": 30,
     "max_width": 480,
@@ -289,7 +290,7 @@ class Ambi:
                 except (BlockingIOError, OSError):
                     pass
                 self._seq = (self._seq + 1) & 0xFFFF
-                await asyncio.sleep(1.0 / max(1, self.config["fps"]))
+                await asyncio.sleep(1.0 / self._capture_fps())
         finally:
             if sock:
                 sock.close()

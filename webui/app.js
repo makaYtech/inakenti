@@ -58,7 +58,7 @@ const AMBI_DEFAULTS = {
   output: "auto",
   sample: "bottom",
   bottom_pct: 35,
-  zones: 50,
+  zones: 49,
   reverse: true,
   fps: 30,
   smoothing_ms: 120,
@@ -1445,6 +1445,7 @@ function applyAmbiConfig(cfg) {
 
   setOut("ambi-bottom-pct-v", `${ambiCfg.bottom_pct}%`);
   setOut("ambi-zones-v", String(ambiCfg.zones));
+  setOut("ambi-preview-meta", `Зон: ${ambiCfg.zones} — как их видит плата`);
   setOut("ambi-fps-v", String(ambiCfg.fps));
   setOut("ambi-smoothing-v", `${ambiCfg.smoothing_ms} мс`);
   setOut("ambi-gamma-v", Number(ambiCfg.gamma).toFixed(1));
@@ -1519,6 +1520,7 @@ function sendAmbiConfig(delay = 220) {
 function renderAmbiPreview(zones) {
   if (!Array.isArray(zones) || !zones.length) return;
   ambiZones = zones;
+  setOut("ambi-preview-meta", `Зон: ${zones.length} — как их видит плата`);
   const el = $("ambi-preview-strip");
   if (!el) return;
   if (el.children.length !== zones.length) {

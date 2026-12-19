@@ -73,4 +73,4 @@
 }
 ```
 
-Диапазоны: `double_ms` 150..600, `triple_ms` 300..1000, `long_ms` 300..1500, `click_hold_ms` 300..1500, `click_hold_window_ms` 150..800, `volume_step` 1..10. `double_ms ≤ triple_ms`. Хранится в NVS, в `state.config.enc` возвращается объектом. Битый/отсутствующий конфиг — значения по умолчанию; неизвестные действия — `none`. JSON ≤ 2 КБ.
+Диапазоны: `double_ms` 150..600, `triple_ms` 300..1000, `long_ms` 300..1500, `click_hold_ms` 300..1500, `click_hold_window_ms` 150..800, `volume_step` 1..10. `double_ms ≤ triple_ms`. Хранится в NVS, в `state.config.enc` возвращается объектом. Битый/отсутствующий конфиг — значения по умолчанию; неизвестные действия — `none`. JSON в пределах общего лимита `config.set` 8 КБ.

@@ -230,7 +230,11 @@ static void ambiBuildGamma() {
 }
 
 static bool ambiStale(uint32_t now) {
-  return !ambiFrameSeen || (uint32_t)(now - ambiLastFrameMs) > AMBI_STALE_MS;
+  // Знаковая разница: handleIk ставит ambiLastFrameMs по своему millis(),
+  // который может быть на 1 мс больше `now`, снятого в начале loop().
+  // Беззнаковая разница тогда даёт 0xFFFFFFFF и ложно включает stale:
+  // каждый принятый кадр на один рендер гасил ленту в ноль (мерцание).
+  return !ambiFrameSeen || (int32_t)(now - ambiLastFrameMs) > (int32_t)AMBI_STALE_MS;
 }
 
 static void ambiStep(uint32_t now) {
@@ -697,9 +701,13 @@ static void handleIk(const uint8_t* buf, int len, const IPAddress& from) {
   armed = true;
   lightsDirty = true;
 
-  cacheIp = from;
-  cacheKnown = true;
-  cacheLastMs = now;
+  // Адрес кеши учим из LC (type 4 ping раз в 2 с): from здесь — IP
+  // ПК-агента, и перезапись cacheIp уводила телеметрию LT на ПК,
+  // оставляя интерфейс и кешу age_ms ~2000 вместо ~1000.
+  if (!cacheKnown) {
+    cacheIp = from;
+    cacheKnown = true;
+  }
 }
 
 // ---------------------------------------------------------------- LT: телеметрия
@@ -826,7 +834,7 @@ void loop() {
     if (len > 0) applyLc(buf, len, lcUdp.remoteIP());
   }
 
-  renderLights(now);
+  renderLights(millis());
 
   if (telemetryNow || now - lastTelemetryMs >= 1000) {
     lastTelemetryMs = now;
